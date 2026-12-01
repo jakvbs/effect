@@ -4740,6 +4740,87 @@ describe("BrowserHost", { concurrent: false }, () => {
         assert.isTrue(submit.defaultPrevented)
       }).pipe(Effect.scoped))
 
+    it.effect("creates an SVG element's children in its namespace, and HTML in a foreignObject", () =>
+      Effect.gen(function*() {
+        const Chart = Html.component({
+          name: "Chart",
+          model: Schema.Boolean,
+          message: Schema.Boolean
+        }).make({
+          init: () => false,
+          update: (_, next) => next,
+          view: (h, linked) =>
+            h.el(
+              "svg",
+              h.el("title", "Chart"),
+              h.el("filter", h.el("feGaussianBlur")),
+              h.el("foreignObject", h.el("path", h.el("svg", h.el("desc")))),
+              linked ? h.el("a") : []
+            )
+        })
+        const app = yield* container
+        const root = yield* BrowserHost.mountEffect(Chart, {}, app)
+        const namespaces = () =>
+          Array.from(
+            app.querySelectorAll("*"),
+            (element) => element.localName + ":" + element.namespaceURI!.split("/").pop()
+          )
+        assert.deepStrictEqual(namespaces(), [
+          "svg:svg",
+          "title:svg",
+          "filter:svg",
+          "feGaussianBlur:svg",
+          "foreignObject:svg",
+          "path:xhtml",
+          "svg:svg",
+          "desc:svg"
+        ])
+        root.send(true)
+        yield* tick
+        assert.strictEqual(namespaces().at(-1), "a:svg")
+      }).pipe(Effect.scoped))
+
+    it.effect("a kept SVG child that redraws while hidden comes back in the SVG namespace", () =>
+      Effect.gen(function*() {
+        const latch = yield* Deferred.make<void>()
+        const Late = Command.make(
+          "Late",
+          { args: {} },
+          () => Effect.as(Deferred.await(latch), true)
+        )
+        const Label = Html.component({
+          name: "Label",
+          model: Schema.Boolean,
+          message: Schema.Boolean
+        }).make({
+          init: ($) => $.set(false).run(Late.make()),
+          update: (_, late) => late,
+          view: (h, late) => late ? h.el("title", "late") : h.el("desc", "early")
+        })
+        const Chart = Html.component({
+          name: "KeptChart",
+          model: Schema.Boolean,
+          message: Schema.Boolean
+        }).make({
+          init: () => true,
+          update: (_, shown) => shown,
+          view: (h, shown) => h.el("svg", shown ? h.keepAlive((s) => Label(s, { key: "l" })) : null)
+        })
+        const app = yield* container
+        const root = yield* BrowserHost.mountEffect(Chart, {}, app)
+        root.send(false)
+        yield* tick
+        assert.isNull(app.querySelector("desc"))
+        yield* Deferred.succeed(latch, undefined)
+        yield* tick
+        root.send(true)
+        yield* tick
+        assert.strictEqual(
+          app.querySelector("title")!.namespaceURI,
+          "http://www.w3.org/2000/svg"
+        )
+      }).pipe(Effect.scoped))
+
     const Native: View.Vocabulary<Native> = {
       name: "native",
       tags: { view: new View.ElementBuilder("view") }

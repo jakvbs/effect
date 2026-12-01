@@ -14,6 +14,26 @@ import * as url from "./url.ts"
 /** @internal */
 export const SVG = "http://www.w3.org/2000/svg"
 
+// SVG elements whose children are HTML, as the HTML parser treats them.
+const htmlIn: ReadonlySet<string> = new Set(["foreignObject", "desc", "title"])
+
+/**
+ * Picks the namespace as the HTML parser would from the parent, or from the
+ * tag when the parent is unknown.
+ *
+ * @internal
+ */
+export const isSvg = (
+  tag: string,
+  parent: globalThis.Node | null | undefined
+): boolean => {
+  const element = parent as globalThis.Element | null | undefined
+  return element?.nodeType === 1
+    ? tag === "svg" ||
+      (element.namespaceURI === SVG && !htmlIn.has(element.localName))
+    : svgTagSet.has(tag)
+}
+
 /** @internal */
 export const attributeOf = (
   element: globalThis.Element,
@@ -800,8 +820,8 @@ export const makeHost = (
   }
 
   return {
-    createElement(tag) {
-      if (svgTagSet.has(tag)) return document.createElementNS(SVG, tag)
+    createElement(tag, _, parent) {
+      if (isSvg(tag, parent)) return document.createElementNS(SVG, tag)
       const element = document.createElement(tag)
       if (tag.length === 4 && tag.toLowerCase() === "form") form(element)
       return element

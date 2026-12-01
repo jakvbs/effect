@@ -19,7 +19,7 @@ import type * as Renderer from "../Renderer.ts"
 import type * as View from "../View.ts"
 import * as BrowserHost from "./BrowserHost.ts"
 import type * as Html from "./Html.ts"
-import { attributeOf, isRadio, radioGroup } from "./internal/dom.ts"
+import { attributeOf, isRadio, isSvg, radioGroup } from "./internal/dom.ts"
 import * as markers from "./internal/markers.ts"
 import * as url from "./internal/url.ts"
 
@@ -439,12 +439,12 @@ const between = (
 
   const host: Kernel.Host<Node> = {
     ...base,
-    createElement(tag, props) {
+    createElement(tag, props, within) {
       const node = take(tag)
       if (node === null) {
-        const element = tag === "form"
+        const element = tag === "form" && !isSvg(tag, within)
           ? container.ownerDocument!.createElement(tag)
-          : base.createElement(tag, props)
+          : base.createElement(tag, props, within)
         fresh.add(element)
         ours.add(element)
         made = true
@@ -548,7 +548,7 @@ const between = (
           }
         }
       }
-      if ((node as Element).localName === "form") {
+      if (node.nodeName === "FORM") {
         const env = inst.env
         if (
           inst.tree.served?.(inst) !== undefined && env.ctx === undefined &&

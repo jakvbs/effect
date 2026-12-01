@@ -38,7 +38,8 @@ export interface Host<N = any> {
     | undefined
   readonly createElement: (
     tag: string,
-    props: Readonly<Record<string, unknown>>
+    props: Readonly<Record<string, unknown>>,
+    parent: N | undefined
   ) => N
   readonly createText: (text: string) => N
   readonly setText: (node: N, text: string) => void
@@ -421,6 +422,35 @@ let receiving: Instance | undefined
 let shown = 0
 const born: Array<Instance | Rec> = []
 let fallen: Instance | undefined
+// The node the elements being created go into, so a host can give each the
+// namespace its parent implies.
+let within: unknown
+// A hidden kept child's container, to the node its nodes left: what the child
+// creates while hidden is made for that node. Weak, so a removed parent goes.
+const leftFrom = new WeakMap<object, WeakRef<object>>()
+
+const isObject = (u: unknown): u is object => typeof u === "object" && u !== null
+
+/** @internal */
+export const refOf = (node: unknown): WeakRef<object> | undefined => isObject(node) ? new WeakRef(node) : undefined
+
+/** @internal */
+export const parkIn = (container: unknown, from: WeakRef<object> | undefined): void => {
+  if (from !== undefined && isObject(container)) leftFrom.set(container, from)
+}
+
+const parentFor = (parent: unknown): unknown => leftFrom.get(parent as object)?.deref() ?? parent
+
+/** @internal */
+export const inside = <A>(parent: unknown, f: () => A): A => {
+  const outer = within
+  within = parentFor(parent)
+  try {
+    return f()
+  } finally {
+    within = outer
+  }
+}
 
 /** @internal */
 export const rendering = { _tag: "Render" } as const
@@ -568,7 +598,7 @@ export const fail = (
     const host = tree.host
     const first = nodeOf(old)
     const parentNode = host.parentOf(first)
-    const fallback = stand(inst, cause)
+    const fallback = inside(parentNode, () => stand(inst, cause))
     if (parentNode != null) {
       place(host, parentNode, fallback, first)
       unplace(host, parentNode, old)
@@ -1272,7 +1302,7 @@ export const settle = (
     rec.kids = undefined
     owner.live--
     try {
-      mountChild(owner, rec)
+      inside(parentNode, () => mountChild(owner, rec))
     } catch (error) {
       rec.kids = [old]
       owner.live++
@@ -1385,17 +1415,12 @@ export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
       return new Rec(view, host.createText(view.text), undefined, inst)
     case "Element": {
       if (view.owned?.length) view = owned(inst, view, view.owned)
-      const node = host.createElement(view.tag, view.props)
+      const node = host.createElement(view.tag, view.props, within)
       if (view.attrs !== View.noFields) setAttrs(host, node, view.attrs)
       const views = view.children
       let kids: Array<Rec> | undefined
       if (dev && views.length > 1) checkKeys(inst.path, views)
-      if (views.length > 0) {
-        kids = new Array(views.length)
-        for (let index = 0; index < views.length; index++) {
-          place(host, node, kids[index] = create(inst, views[index]!), null)
-        }
-      }
+      if (views.length > 0) kids = createKids(inst, node, views)
       if (view.props !== View.noFields) setProps(host, node, view.props)
       host.made?.(node, inst)
       const rec = new Rec(view, node, kids, inst)
@@ -1416,6 +1441,25 @@ export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
     case "Outlet":
       return createOutlet(inst, view)
   }
+}
+
+const createKids = (
+  inst: Instance,
+  node: unknown,
+  views: ReadonlyArray<View.Node<any, any>>
+): Array<Rec> => {
+  const host = inst.tree.host
+  const kids: Array<Rec> = new Array(views.length)
+  const outer = within
+  within = node
+  try {
+    for (let index = 0; index < views.length; index++) {
+      place(host, node, kids[index] = create(inst, views[index]!), null)
+    }
+  } finally {
+    within = outer
+  }
+  return kids
 }
 
 const createOutlet = (inst: Instance, view: View.Outlet): Rec => {
@@ -1569,7 +1613,7 @@ export const replace = (
   const host = inst.tree.host
   const at = nodeOf(old)
   const parent = host.parentOf(at)
-  const next = create(inst, view)
+  const next = inside(parent, () => create(inst, view))
   place(host, parent, next, at)
   remove(inst, parent, old)
   return next
@@ -1680,13 +1724,7 @@ const patchElement = (
   const olds = rec.kids
   if (dev && views.length > 1) checkKeys(inst.path, views)
   if (olds === undefined) {
-    if (views.length > 0) {
-      const kids: Array<Rec> = new Array(views.length)
-      for (let index = 0; index < views.length; index++) {
-        place(host, node, kids[index] = create(inst, views[index]!), null)
-      }
-      rec.kids = kids
-    }
+    if (views.length > 0) rec.kids = createKids(inst, node, views)
   } else if (views.length === 0) {
     for (let index = 0; index < olds.length; index++) {
       release(inst, olds[index]!)
@@ -1813,11 +1851,17 @@ const patchList = (
       else last = to
     } else (gone ??= []).push(old)
   }
-  for (let index = start; index <= end; index++) {
-    const source = sources === undefined ? 0 : sources[index - start]!
-    out[index] = source === 0
-      ? create(inst, views[index]!)
-      : patch(inst, olds[source - 1]!, views[index]!)
+  const outer = within
+  within = parentFor(parent)
+  try {
+    for (let index = start; index <= end; index++) {
+      const source = sources === undefined ? 0 : sources[index - start]!
+      out[index] = source === 0
+        ? create(inst, views[index]!)
+        : patch(inst, olds[source - 1]!, views[index]!)
+    }
+  } finally {
+    within = outer
   }
   if (gone !== undefined) {
     if (whole && gone.length === olds.length && host.clear !== undefined) {
@@ -1944,9 +1988,11 @@ export const mount = (
     env
   )
   instance.named = options.path
-  if (start(instance) === undefined) {
-    instance.rendered = stand(instance, instance.failure!)
-  }
+  inside(container, () => {
+    if (start(instance) === undefined) {
+      instance.rendered = stand(instance, instance.failure!)
+    }
+  })
   place(host, container, instance.rendered!, null)
   flush(tree, from)
   if (options.unwired !== true) leave(tree)

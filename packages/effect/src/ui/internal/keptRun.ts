@@ -16,6 +16,8 @@ export interface Entry {
   parked: boolean
   alive: Alive | undefined
   round: number
+  // The parent its nodes had when last shown.
+  from?: WeakRef<object> | undefined
 }
 
 const atOf = (entry: Entry): Rec => entry.loading ?? entry.inst.at!
@@ -247,7 +249,9 @@ const parkLoading = (tree: Kernel.Tree, entry: Entry): void => {
     )
   }
   const fallback = at.kids![0]!
-  Kernel.place(tree.host, make(), fallback, null)
+  const container = make()
+  Kernel.parkIn(container, entry.from)
+  Kernel.place(tree.host, container, fallback, null)
   entry.parked = true
   toggle(fallback, false)
 }
@@ -268,7 +272,9 @@ const park = (tree: Kernel.Tree, entries: Array<Entry>): void => {
       )
       continue
     }
-    Kernel.place(tree.host, make(), child.rendered!, null)
+    const container = make()
+    Kernel.parkIn(container, entry.from)
+    Kernel.place(tree.host, container, child.rendered!, null)
     off.add(child)
     toggle(child.rendered!, false)
     tree.drawn?.(child, false)
@@ -527,14 +533,17 @@ export const keeper: Kernel.Keeper = {
         owner.closed
       ) return !held(owner, rec)
       entry.rec = undefined
+      entry.from = Kernel.refOf(owner.tree.host.parentOf(Kernel.nodeOf(rec)))
       lazy.unwatch(rec)
       keep(owner.tree, entry)
       return true
     }
     if (entry === undefined || entry.rec !== rec || owner.closed) return false
     entry.rec = undefined
-    if (!entry.inst.closed) keep(owner.tree, entry)
-    else {
+    if (!entry.inst.closed) {
+      entry.from = Kernel.refOf(owner.tree.host.parentOf(Kernel.nodeOf(rec)))
+      keep(owner.tree, entry)
+    } else {
       const kids = rec.kids!
       for (let index = kids.length - 1; index >= 0; index--) {
         Kernel.release(owner, kids[index]!)
