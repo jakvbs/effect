@@ -1672,7 +1672,8 @@ export type HeadlessTypeId = typeof HeadlessTypeId
  * **Details**
  *
  * It keeps its own Model, `update`, Commands and Scope. It isn't a
- * `Mountable`, so it can't be a root, a page or a feature.
+ * `Mountable`, so it can't be a root, a page or a feature. `Model` and
+ * `Msg` are its Model and message types, which type a `Story` of it.
  *
  * The `view` closure given to the call is the consumer's code. A child
  * declared in it, its `onEmit` and `onFailure` messages, and a fallback in
@@ -1727,7 +1728,9 @@ export interface Headless<
   in Sh = never,
   in SV = never,
   in Rp = never,
-  in K = never
+  in K = never,
+  out Model = unknown,
+  out Msg = unknown
 > extends Pipeable.Pipeable {
   /**
    * Declares a child of this component in a parent's view, from the parent's
@@ -1767,6 +1770,8 @@ export interface Headless<
     readonly _SV: Types.Contravariant<SV>
     readonly _Rp: Types.Contravariant<Rp>
     readonly _K: Types.Contravariant<K>
+    readonly _Model: Types.Covariant<Model>
+    readonly _Msg: Types.Covariant<Msg>
   }
   /** What `define` returned. `provide` keeps it, so `definition.name` is the name the component was defined with. */
   readonly definition: Definition.Any
@@ -2199,13 +2204,15 @@ type KeepAliveOnly<Ka extends boolean, Ends extends boolean> = [Ka] extends [fal
   : { readonly "~keepAlive": Ends }
 
 /**
- * The props of a component.
+ * The props of a component or a headless component.
  *
  * @stability unstable
  * @category utility types
  * @since 4.2.0
  */
-export type Props<C> = C extends Mountable.Members<infer P, infer _Events, infer _R> ? P : never
+export type Props<C> = C extends Mountable.Members<infer P, infer _Events, infer _R> ? P
+  : C extends Headless<infer P, infer _E, infer _Parts, infer _R, infer _Rcv> ? P
+  : never
 
 /**
  * Accepts plain props or an Effect that produces them. Effects must satisfy
@@ -2241,13 +2248,15 @@ type PlainProps<Props> = unknown extends Props ? Primitive | AnyObject
     & ([keyof Props] extends [never] ? Primitive | AnyObject : NotEffectObject)
 
 /**
- * The events of a component.
+ * The events of a component or a headless component.
  *
  * @stability unstable
  * @category utility types
  * @since 4.2.0
  */
-export type Events<C> = C extends Mountable.Members<infer _Props, infer E, infer _R> ? E : never
+export type Events<C> = C extends Mountable.Members<infer _Props, infer E, infer _R> ? E
+  : C extends Headless<infer _P, infer E, infer _Parts, infer _R, infer _Rcv> ? E
+  : never
 
 /**
  * The requirements of a component: the Commands and feature services it uses.
@@ -2259,7 +2268,7 @@ export type Events<C> = C extends Mountable.Members<infer _Props, infer E, infer
 export type Requirements<C> = C extends Mountable.Members<infer _Props, infer _Events, infer R> ? R : never
 
 /**
- * The Model of a component.
+ * The Model of a component or a headless component.
  *
  * @stability unstable
  * @category utility types
@@ -2275,10 +2284,22 @@ export type Model<C> = C extends Members<
   infer _V,
   infer _L
 > ? M
+  : C extends Headless<
+    infer _P,
+    infer _E,
+    infer _Parts,
+    infer _R,
+    infer _Rcv,
+    infer _Sh,
+    infer _SV,
+    infer _Rp,
+    infer _K,
+    infer M
+  > ? M
   : never
 
 /**
- * The message type of a component.
+ * The message type of a component or a headless component.
  *
  * @stability unstable
  * @category utility types
@@ -2294,6 +2315,19 @@ export type Message<C> = C extends Members<
   infer _V,
   infer _L
 > ? Msg
+  : C extends Headless<
+    infer _P,
+    infer _E,
+    infer _Parts,
+    infer _R,
+    infer _Rcv,
+    infer _Sh,
+    infer _SV,
+    infer _Rp,
+    infer _K,
+    infer _M,
+    infer Msg
+  > ? Msg
   : never
 
 /**
@@ -2589,7 +2623,9 @@ const HeadlessProto = Object.assign(Object.create(Function.prototype), {
     _Rcv: (_: never) => _,
     _Sh: (_: never) => _,
     _SV: (_: never) => _,
-    _Rp: (_: never) => _
+    _Rp: (_: never) => _,
+    _Model: (_: never) => _,
+    _Msg: (_: never) => _
   },
   pipe: Proto.pipe,
   "~sync": Proto["~sync"],
@@ -3097,7 +3133,9 @@ export interface Definition<
     ([SV] extends [never] ? never : Shared<Name>) | Composed.Shares<Parts>,
     SV,
     Rp,
-    K
+    K,
+    Model,
+    Msg
   >
   /**
    * Finishes a headless owner with no parts of its own. The caller's `view`
@@ -3153,7 +3191,9 @@ export interface Definition<
     Shared<Name>,
     SV,
     Rp,
-    K
+    K,
+    Model,
+    Msg
   >
   /** Finishes the component. */
   make<
