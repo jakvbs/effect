@@ -156,7 +156,9 @@ export interface HostMount<Node> {
  * `createElement` gets the element's props, for options fixed at
  * construction. It must not change or keep the record. `setProp` still sets
  * each prop after the children are placed, and a changed prop never rebuilds
- * the node: give the element a new `key` to remount it.
+ * the node: give the element a new `key` to remount it. It also gets the
+ * node the element will be inserted into, when the renderer knows it, so a
+ * host can choose a namespace, such as SVG's, from it.
  *
  * `elements` lists the vocabularies the host shows, by name, or is `"any"`.
  * `controlled` lists the properties re-applied after every patch, since the
@@ -226,7 +228,11 @@ export interface HostMount<Node> {
  * @since 4.2.0
  */
 export interface Host<Node> {
-  createElement(tag: string, props: Readonly<Record<string, unknown>>): Node
+  createElement(
+    tag: string,
+    props: Readonly<Record<string, unknown>>,
+    parent?: Node | undefined
+  ): Node
   createText(text: string): Node
   setText(node: Node, text: string): void
   /**
