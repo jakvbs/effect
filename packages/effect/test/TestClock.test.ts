@@ -216,6 +216,17 @@ describe("TestClock", () => {
       assert.strictEqual(testClock.currentTimeNanosUnsafe(), 199023438000000n)
     }))
 
+  it.effect("currentTimeMillis - returns integer milliseconds after fractional adjustments", () =>
+    Effect.gen(function*() {
+      const testClock = yield* TestClock.make()
+      yield* testClock.adjust(Duration.nanos(1_500_000n))
+      assert.strictEqual(testClock.currentTimeMillisUnsafe(), 1)
+      assert.strictEqual(yield* testClock.currentTimeMillis, 1)
+      yield* testClock.setTime(199023438.75)
+      assert.strictEqual(testClock.currentTimeMillisUnsafe(), 199023438)
+      assert.strictEqual(yield* testClock.currentTimeMillis, 199023438)
+    }))
+
   it.effect("setTime - preserves wall-clock nanoseconds for large timestamps", () =>
     Effect.gen(function*() {
       const testClock = yield* TestClock.make()

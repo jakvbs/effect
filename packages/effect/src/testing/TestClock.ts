@@ -332,7 +332,7 @@ class TestClockImpl implements TestClock {
     return { timestamp: this.currentTimestamp, sleeps: pending }
   }
 
-  readonly currentTimeMillisUnsafe = (): number => this.currentTimestamp
+  readonly currentTimeMillisUnsafe = (): number => Math.floor(this.currentTimestamp)
   readonly currentTimeNanosUnsafe = (): bigint => this.currentWallNanos
   readonly monotonicTimeNanosUnsafe = (): bigint => this.currentMonotonicNanos
   readonly currentTimeMillis = Effect.sync(this.currentTimeMillisUnsafe)
