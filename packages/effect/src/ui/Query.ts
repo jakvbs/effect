@@ -79,6 +79,7 @@ import * as Tracer from "../Tracer.ts"
 import type * as Types from "../Types.ts"
 import { runCodec } from "./internal/codecRun.ts"
 import type { Given } from "./internal/given.ts"
+import { parseInterval, subSecondHint } from "./internal/interval.ts"
 import * as componentQueries from "./internal/queries.ts"
 import * as queryCore from "./internal/queryCore.ts"
 import { addListener, NonJsonLeaf } from "./internal/queryCore.ts"
@@ -2749,18 +2750,6 @@ const nonNegative = (
   return Duration.toMillis(duration)
 }
 
-const subSecondHint = "A bare number is milliseconds: write a sub-second interval as a Duration string, such as " +
-  "\"500 millis\"."
-
-/** The interval in milliseconds, or why the input isn't one. */
-const parseInterval = (input: Duration.Input): number | "invalid" => {
-  if (typeof input === "number" && !(input >= 1000)) return "invalid"
-  const duration = Duration.fromInput(input)
-  if (Option.isNone(duration)) return "invalid"
-  const ms = Duration.toMillis(duration.value)
-  return ms > 0 ? ms : "invalid"
-}
-
 /**
  * Builds a query's data, and throws on what a definition may not say.
  */
@@ -3124,6 +3113,12 @@ interface WatchHandle {
    * release, and a watcher registered by then keeps the fetch.
    */
   readonly unregister: (abandon?: boolean) => void
+  /**
+   * Sets the watcher's own interval in milliseconds, or none with
+   * `undefined`. When that changes the entry's, it counts again from the
+   * last settle.
+   */
+  readonly setInterval: (ms: number | undefined) => void
 }
 
 interface PatchedView {
@@ -3253,6 +3248,10 @@ interface CacheInternals {
    * is never called for the state at registration: read `current()` or
    * `patchedView()`. With `patched`, `onChange` gets the patched view;
    * otherwise the server value, and `patched` is always false.
+   *
+   * A watcher's `interval` polls the entry while the watcher stays. The entry
+   * polls at the shortest of its query's `refetchInterval` and its watchers'
+   * intervals.
    */
   readonly watch: (
     def: QueryDef,
@@ -3268,6 +3267,8 @@ interface CacheInternals {
       readonly patched?: boolean | undefined
       readonly watcher?: string | undefined
       readonly cause?: number | undefined
+      /** The watcher's own interval in milliseconds, as `setInterval` sets it. */
+      readonly interval?: number | undefined
     } | undefined
   ) => WatchHandle
   /**
@@ -4119,6 +4120,8 @@ interface Watcher {
   readonly path: string | undefined
   /** The active fact's `seq` at registration, when logging is enabled. */
   readonly cause: number | undefined
+  /** Its own interval in milliseconds, beside the query's `refetchInterval`. */
+  interval: number | undefined
   /** The hold it registered under, or -1. */
   readonly generation: number
   /** Registered inside the fetch-free window. */
@@ -5851,11 +5854,25 @@ const buildCache = (
       fireInterval(entry)
     })
   }
+  /** The shortest of the query's interval for this settle and the watchers' own. */
+  const pollMs = (entry: Entry): number | undefined => {
+    let ms = intervalMs(entry)
+    if (entry.result === undefined) return undefined
+    for (const watcher of entry.watchers) {
+      const own = watcher.interval
+      if (own !== undefined && (ms === undefined || own < ms)) ms = own
+    }
+    return ms
+  }
+  /** A watcher's own interval came, went or changed: when the entry's changed, it counts again from the settle. */
+  const retimeInterval = (entry: Entry, before: number | undefined): void => {
+    if (pollMs(entry) !== before) scheduleInterval(entry)
+  }
   /** Counts from the last settle. Called at a settle and at the zero-to-one watch. */
   const scheduleInterval = (entry: Entry): void => {
     stopInterval(entry)
     if (settleOnce || entry.removed || entry.watchers.size === 0) return
-    const ms = intervalMs(entry)
+    const ms = pollMs(entry)
     if (ms === undefined) return
     entry.intervalDue = entry.settledAt + ms
     armInterval(entry)
@@ -5871,7 +5888,7 @@ const buildCache = (
       entry.fetch !== undefined
     ) return
     if (entry.intervalCancel !== undefined || paused()) return
-    const ms = intervalMs(entry)
+    const ms = pollMs(entry)
     if (ms === undefined) return
     entry.intervalDue = now() + ms
     armInterval(entry)
@@ -6325,6 +6342,7 @@ const buildCache = (
       : patched
       ? patchedViewOf(entry, view(entry))
       : { result: view(entry), patched: false }
+    const before = first ? undefined : pollMs(entry)
     const watcher: Watcher = {
       onChange,
       onDefect,
@@ -6333,6 +6351,7 @@ const buildCache = (
       patched,
       path: watchOptions?.watcher,
       cause: watchOptions?.cause,
+      interval: watchOptions?.interval,
       generation: holds > 0 ? generation : -1,
       windowed,
       provisional,
@@ -6342,7 +6361,9 @@ const buildCache = (
     }
     entry.watchers.add(watcher)
     cancelIdle(entry)
-    if (first && holds === 0) scheduleInterval(entry)
+    if (first) {
+      if (holds === 0) scheduleInterval(entry)
+    } else if (watcher.interval !== undefined) retimeInterval(entry, before)
     return {
       logKey: () => logKeyOf(entry),
       current: () => withheld() ? provisionalView() : view(entry),
@@ -6351,11 +6372,23 @@ const buildCache = (
           ? { result: provisionalView(), patched: false }
           : patchedViewOf(entry, view(entry)),
       more: () => moreOf(entry),
+      setInterval: (ms) => {
+        if (!watcher.active || watcher.interval === ms) return
+        const before = pollMs(entry)
+        watcher.interval = ms
+        retimeInterval(entry, before)
+      },
       unregister: (abandon) => {
         if (!watcher.active) return
         watcher.active = false
+        const before = watcher.interval === undefined
+          ? undefined
+          : pollMs(entry)
         entry.watchers.delete(watcher)
-        if (entry.watchers.size > 0) return
+        if (entry.watchers.size > 0) {
+          if (watcher.interval !== undefined) retimeInterval(entry, before)
+          return
+        }
         stopInterval(entry)
         entry.moreError = undefined
         if (isBareFailure(entry.result) && !settleOnce && !inWindow(entry)) {
