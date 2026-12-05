@@ -653,8 +653,13 @@ const make = (
         ? url.hash
         : undefined
     }
-    const parsed = (href: string | undefined) =>
-      href !== undefined && Option.isSome(routes.parse(href)) ? href : undefined
+    const parsed = (href: string | undefined) => {
+      if (href === undefined) return undefined
+      const resolved = routes.resolve(href)
+      return Option.isSome(resolved) && !resolved.value.notFound
+        ? href
+        : undefined
+    }
     const follow = (event: Event, url: URL | undefined, external: boolean) => {
       if (url === undefined) return
       const href = (!external && parsed(local(url))) ||
