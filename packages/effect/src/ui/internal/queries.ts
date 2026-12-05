@@ -17,6 +17,7 @@ import * as Stream from "../../Stream.ts"
 import type * as Component from "../Component.ts"
 import type * as Query from "../Query.ts"
 import * as Subscription from "../Subscription.ts"
+import { parseInterval, subSecondHint } from "./interval.ts"
 import * as queryCore from "./queryCore.ts"
 import { sameRecord } from "./shared.ts"
 
@@ -46,6 +47,14 @@ export interface Entry {
   readonly dropPrevious: boolean
   readonly onChange: ((...args: Array<any>) => unknown) | undefined
   readonly restore: false | undefined
+  /**
+   * From `refetchInterval`: milliseconds, or a function of the instance's
+   * current Model, props and queries. `undefined` without one.
+   */
+  readonly refetchInterval:
+    | number
+    | (($: Component.Current<any, any, any>) => Duration.Input | undefined)
+    | undefined
 }
 
 /**
@@ -70,6 +79,8 @@ export interface Marker {
   readonly argsKey: string | undefined
   /** Set for one key of a keyed query: its values are collected into the query's result. */
   readonly keyed: boolean
+  /** The instance's own polling interval for the entry, in milliseconds. */
+  readonly interval: number | undefined
 }
 
 /**
@@ -255,6 +266,7 @@ const parse = (component: string, queries: unknown): ReadonlyArray<Entry> => {
       query,
       queryMany,
       onChange,
+      refetchInterval,
       restore
     } = entry as Record<string, unknown>
     if ((query === undefined) === (queryMany === undefined)) {
@@ -273,6 +285,18 @@ const parse = (component: string, queries: unknown): ReadonlyArray<Entry> => {
     if (restore !== undefined && restore !== false) {
       throw fail("has a restore that isn't false.")
     }
+    let interval: Entry["refetchInterval"]
+    if (typeof refetchInterval === "function") {
+      interval = refetchInterval as Entry["refetchInterval"]
+    } else if (refetchInterval !== undefined) {
+      const ms = parseInterval(refetchInterval as Duration.Input)
+      if (ms === "invalid") {
+        throw fail(
+          `has a refetchInterval that isn't positive, or is a bare number under 1000. ${subSecondHint}`
+        )
+      }
+      interval = ms === Infinity ? undefined : ms
+    }
     const list = queryModule().defOf(definition).list !== undefined
     if (queryMany !== undefined && list) {
       throw fail(
@@ -290,6 +314,7 @@ const parse = (component: string, queries: unknown): ReadonlyArray<Entry> => {
         : Duration.toMillis(debounce as Duration.Input),
       dropPrevious: dropPrevious === true,
       onChange: onChange as Entry["onChange"],
+      refetchInterval: interval,
       restore
     }
   })
@@ -500,16 +525,33 @@ export const bind = (
     out[stateKey] = state
     return out
   }
+  const intervalOf = (state: State, entry: Entry): number | undefined => {
+    const interval = entry.refetchInterval
+    if (typeof interval !== "function") return interval
+    const input = interval(state.$)
+    if (input === undefined) return undefined
+    const ms = parseInterval(input)
+    if (ms === "invalid") {
+      throw new Error(
+        `${component}: the refetchInterval of queries.${entry.name} returned zero, a negative or a bare number under 1000. ${subSecondHint}`
+      )
+    }
+    return ms === Infinity ? undefined : ms
+  }
   const watchesOf = (state: State) =>
     entries.flatMap((entry) => {
       const current = argsOf(state, entry)
+      const interval = current.argsKey === undefined &&
+          current.entries === undefined
+        ? undefined
+        : intervalOf(state, entry)
       const watchName = `~query/${entry.name}`
       const watchOf = (
         args: unknown,
         argsKey: string | undefined,
         keyed: boolean
       ) => {
-        const marker: Marker = { entry, args, argsKey, keyed }
+        const marker: Marker = { entry, args, argsKey, keyed, interval }
         return {
           [Subscription.TypeId]: Subscription.TypeId,
           // New args are a new key, so the old watcher goes before the new one registers.
