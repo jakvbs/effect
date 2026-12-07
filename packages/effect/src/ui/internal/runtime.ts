@@ -1052,6 +1052,7 @@ export const prerender = (
     readonly sink?: services.ServerSink | undefined
     readonly onFinish?: ((cache: queryCore.Cache) => void) | undefined
     readonly onUnencoded?: ((path: string, cause: Cause.Cause<SchemaIssue.Issue>) => void) | undefined
+    readonly onRedacted?: ((path: string) => void) | undefined
   }
 ): Effect.Effect<Renderer.Prerendered<any>> =>
   withProps(rootProps, (props) =>
@@ -1106,7 +1107,8 @@ export const prerender = (
           options.includeProps === true
             ? yield* serialize.encodeProps(instance, props, ctx)
             : undefined,
-          options.onUnencoded
+          options.onUnencoded,
+          options.onRedacted
         )
         return {
           nodes,

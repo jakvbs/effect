@@ -22,8 +22,9 @@
  * - an instance was still waiting for its Layer when the budget was spent;
  * - the root crashed on the server or client;
  * - a server-rendered instance's Model couldn't be encoded for hydration
- *   (intentional deferrals, such as redacted state or client-only Layers,
- *   are allowed);
+ *   (intentional deferrals, such as client-only Layers, are allowed);
+ * - a server-rendered instance's state holds a `Schema.Redacted`, unless
+ *   `allowRedacted` permits its path;
  * - a problem was reported, on either side.
  *
  * **Example** (Checking a page hydrates)
@@ -330,6 +331,10 @@ const stepLimit = 10_000
  * stale at hydration, and refetched, unless its query's `staleTime` is
  * `"Infinity"`.
  *
+ * `allowRedacted` opts specific paths (an array of exact instance paths) or
+ * all paths (`true`) out of failing when a server-rendered instance's state
+ * holds a `Schema.Redacted` and is therefore deferred without hydration.
+ *
  * **Gotchas**
  *
  * To test `Command.ServerCommandIssued` or a server root crash, use
@@ -366,6 +371,7 @@ export const ssr = <
     readonly query?: Renderer.QueryOptions | undefined
     readonly logSize?: number | undefined
     readonly frames?: ((container: globalThis.Element) => string) | undefined
+    readonly allowRedacted?: boolean | ReadonlyArray<string> | undefined
   }
 ): Effect.Effect<
   Ssr<Model, Msg, Events, Props>,
@@ -386,6 +392,10 @@ export const ssr = <
     const budget = Duration.toMillis(options?.budget ?? "500 millis")
     const isStatic = options?.static === true
     const logSize = options?.logSize ?? Infinity
+    const allowRedacted = options?.allowRedacted
+    const allowedRedacted = allowRedacted === true || allowRedacted === false || allowRedacted === undefined
+      ? undefined
+      : new Set(allowRedacted)
     const now = () => clock.currentTimeMillisUnsafe()
 
     // The wakes of the tree's own sleepers. A sleeper drains the scheduler when it wakes.
@@ -466,6 +476,12 @@ export const ssr = <
       onUnencoded: (path, cause) => {
         problems.push(
           `${path}: the server didn't ship its state, which doesn't encode as JSON. ${formatCause(cause)}`
+        )
+      },
+      onRedacted: (path) => {
+        if (allowRedacted === true || allowedRedacted?.has(path)) return
+        problems.push(
+          `${path}: the server didn't ship its state because it holds a Schema.Redacted, so the client rebuilds it and everything under it without hydration. Keep the secret in a leaf component or in a service, or allow this path with allowRedacted.`
         )
       }
     }).pipe(
