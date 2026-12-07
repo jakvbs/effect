@@ -12,7 +12,7 @@ import * as Kernel from "./kernel.ts"
 import { segment, slotSegment } from "./paths.ts"
 import * as queryCore from "./queryCore.ts"
 import type * as services from "./services.ts"
-import { encodeJson, encodePage, stateCodecOf } from "./stateCodec.ts"
+import { encodeJson, encodePage } from "./stateCodec.ts"
 
 interface Page {
   readonly state: unknown
@@ -247,7 +247,8 @@ export const write = (
   to: services.ServerSink,
   rootKey?: string | undefined,
   props?: unknown,
-  onUnencoded?: ((path: string, cause: Cause.Cause<SchemaIssue.Issue>) => void) | undefined
+  onUnencoded?: ((path: string, cause: Cause.Cause<SchemaIssue.Issue>) => void) | undefined,
+  onRedacted?: ((path: string) => void) | undefined
 ): Effect.Effect<Renderer.State> =>
   Effect.map(awaitEncoded(late), () => {
     const state: Record<string, unknown> = {}
@@ -302,13 +303,14 @@ export const write = (
           if (!under) {
             const exit = encodedOf(snap)
             if (exit === undefined || Exit.isFailure(exit)) {
-              if (
-                stateCodecOf(inst.component as unknown as Component.Any)
-                  .redacted
-              ) warnRedacted(inst, ctx)
-              else if (exit !== undefined && !isRedacted(exit.cause)) {
-                warnUnencoded(inst, ctx, exit.cause)
-                onUnencoded?.(path, exit.cause)
+              if (exit !== undefined) {
+                if (isRedacted(exit.cause)) {
+                  warnRedacted(inst, ctx)
+                  onRedacted?.(path)
+                } else {
+                  warnUnencoded(inst, ctx, exit.cause)
+                  onUnencoded?.(path, exit.cause)
+                }
               }
               deferredPaths.push(path)
               under = true
