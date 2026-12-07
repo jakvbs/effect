@@ -68,7 +68,7 @@ it.effect("omits reads with Redacted args, success or error schemas from the ser
     view: (h) => h.div("safe")
   })
   return Effect.gen(function*() {
-    const rendered = yield* ssr(App, {})
+    const rendered = yield* ssr(App, {}, { allowRedacted: ["/Secrets"] })
     const wire = rendered.html + HtmlServer.serializeState(rendered.state)
     for (
       const secret of [
@@ -128,7 +128,7 @@ const hydrationCase = <A>(
       view: (h) => h.div("safe")
     })
     return Effect.gen(function*() {
-      const rendered = yield* ssr(App, {})
+      const rendered = yield* ssr(App, {}, excluded ? { allowRedacted: ["/App"] } : undefined)
       assert.notInclude(
         rendered.html + HtmlServer.serializeState(rendered.state),
         "recursive-secret"

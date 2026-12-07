@@ -10,6 +10,7 @@ import {
   Fiber,
   Layer,
   Option,
+  Redacted,
   Schema,
   SchemaGetter,
   type Scope,
@@ -3892,6 +3893,171 @@ describe("HtmlServer", { concurrent: false }, () => {
         expect.stringMatching(/^\/App: the root failed on the server in view:[\s\S]*view crashed/),
         expect.stringMatching(/^\/App: the root failed on the client:[\s\S]*view crashed/)
       ])
+    }))
+
+  it.effect("ssr() fails when a mounted root or nested child holds Schema.Redacted in its Model", () =>
+    Effect.gen(function*() {
+      const Secret = Html.component({
+        name: "Secret",
+        model: Schema.Struct({ token: Schema.Redacted(Schema.String) }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ token: Redacted.make("secret-token") }),
+        update: ($) => $.model,
+        view: (h) => h.p("hidden")
+      })
+      const Page = Html.component({
+        name: "Page",
+        model: Schema.Struct({}),
+        message: Schema.Never
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) => h.div(Secret(h, { key: "s", props: {} }))
+      })
+      const rootError = yield* hosted(Effect.flip(ssr(Secret, {})))
+      assert.strictEqual(rootError.problems.length, 1)
+      assert.include(rootError.problems[0], "/Secret:")
+      assert.include(rootError.problems[0], "Schema.Redacted")
+
+      const childError = yield* hosted(Effect.flip(ssr(Page, {})))
+      assert.strictEqual(childError.problems.length, 1)
+      assert.include(childError.problems[0], "/Page/Secret[s]:")
+      assert.include(childError.problems[0], "Schema.Redacted")
+    }))
+
+  it.effect("ssr() passes when Schema.Redacted lives only in an unmounted leaf or a client-only Layer", () =>
+    Effect.gen(function*() {
+      const Secret = Html.component({
+        name: "Secret",
+        model: Schema.Struct({ token: Schema.Redacted(Schema.String) }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ token: Redacted.make("secret-token") }),
+        update: ($) => $.model,
+        view: (h) => h.p("hidden")
+      })
+      const ClientOnlySecret = Secret.pipe(
+        Component.provide(Layer.empty, { server: false })
+      )
+      const Page = Html.component({
+        name: "Page",
+        model: Schema.Struct({ open: Schema.Boolean }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ open: false }),
+        update: ($) => $.model,
+        view: (h, { open }) =>
+          h.div(
+            open ? Secret(h, { key: "leaf", props: {} }) : h.p("closed"),
+            ClientOnlySecret(h, { key: "client", props: {} })
+          )
+      })
+      const result = yield* hosted(ssr(Page, {}))
+      assert.deepStrictEqual(result.adopted, ["/Page"])
+      assert.deepStrictEqual(result.state["~deferred"], ["/Page/Secret[client]"])
+    }))
+
+  it.effect("ssr() allowRedacted permits only listed paths (or all with true) without hiding unencoded state", () =>
+    Effect.gen(function*() {
+      const Secret = Html.component({
+        name: "Secret",
+        model: Schema.Struct({ token: Schema.Redacted(Schema.String) }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ token: Redacted.make("secret-token") }),
+        update: ($) => $.model,
+        view: (h) => h.p("hidden")
+      })
+      const Single = Html.component({
+        name: "Single",
+        model: Schema.Struct({}),
+        message: Schema.Never
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) => h.div(Secret(h, { key: "a", props: {} }))
+      })
+      const Pair = Html.component({
+        name: "Pair",
+        model: Schema.Struct({}),
+        message: Schema.Never
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div(
+            Secret(h, { key: "a", props: {} }),
+            Secret(h, { key: "b", props: {} })
+          )
+      })
+      const allowed = yield* hosted(ssr(Single, {}, { allowRedacted: ["/Single/Secret[a]"] }))
+      assert.deepStrictEqual(allowed.adopted, ["/Single"])
+      assert.deepStrictEqual(allowed.state["~deferred"], ["/Single/Secret[a]"])
+
+      // An allowlist only exempts the listed exact paths and still fails on any other redacted instance.
+      const unallowed = yield* hosted(Effect.flip(ssr(Pair, {}, { allowRedacted: ["/Pair/Secret[a]"] })))
+      assert.strictEqual(unallowed.problems.length, 1)
+      assert.include(unallowed.problems[0], "/Pair/Secret[b]:")
+      assert.include(unallowed.problems[0], "Schema.Redacted")
+
+      // A child allowlist entry does not exempt a redacted parent.
+      const RedactedParent = Html.component({
+        name: "RedactedParent",
+        model: Schema.Struct({ token: Schema.Redacted(Schema.String) }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ token: Redacted.make("parent-secret") }),
+        update: ($) => $.model,
+        view: (h) => h.div(Secret(h, { key: "a", props: {} }))
+      })
+      const parentError = yield* hosted(
+        Effect.flip(ssr(RedactedParent, {}, { allowRedacted: ["/RedactedParent/Secret[a]"] }))
+      )
+      assert.strictEqual(parentError.problems.length, 1)
+      assert.include(parentError.problems[0], "/RedactedParent:")
+
+      // Explicit false or empty allowlist still fails.
+      const falseError = yield* hosted(Effect.flip(ssr(Single, {}, { allowRedacted: false })))
+      assert.strictEqual(falseError.problems.length, 1)
+      assert.include(falseError.problems[0], "/Single/Secret[a]:")
+      const emptyError = yield* hosted(Effect.flip(ssr(Single, {}, { allowRedacted: [] })))
+      assert.strictEqual(emptyError.problems.length, 1)
+      assert.include(emptyError.problems[0], "/Single/Secret[a]:")
+
+      // `allowRedacted: true` permits all redacted paths.
+      const allAllowed = yield* hosted(ssr(Pair, {}, { allowRedacted: true }))
+      assert.deepStrictEqual(allAllowed.adopted, ["/Pair"])
+      assert.deepStrictEqual(allAllowed.state["~deferred"], ["/Pair/Secret[a]", "/Pair/Secret[b]"])
+
+      // Non-redacted unencoded state still fails via onUnencoded even when allowRedacted is true.
+      const BadDate = Html.component({
+        name: "BadDate",
+        model: Schema.Struct({ at: Schema.Date }),
+        message: Schema.Never
+      }).make({
+        init: () => ({ at: new Date(NaN) }),
+        update: ($) => $.model,
+        view: (h, { at }) => h.p(String(at.getTime()))
+      })
+      const Mixed = Html.component({
+        name: "Mixed",
+        model: Schema.Struct({}),
+        message: Schema.Never
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div(
+            Secret(h, { key: "a", props: {} }),
+            BadDate(h, { key: "d", props: {} })
+          )
+      })
+      const unencodedError = yield* hosted(Effect.flip(ssr(Mixed, {}, { allowRedacted: true })))
+      assert.strictEqual(unencodedError.problems.length, 1)
+      assert.include(unencodedError.problems[0], "/Mixed/BadDate[d]:")
+      assert.include(unencodedError.problems[0], "doesn't encode as JSON")
+      assert.include(unencodedError.problems[0], "Expected a valid Date")
     }))
 })
 
