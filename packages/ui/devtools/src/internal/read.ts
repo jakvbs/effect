@@ -712,7 +712,8 @@ export const reasonText: { readonly [R in Inspector.Reason]: string } = {
   switch: "interrupted (switch)",
   unmount: "interrupted (unmount)",
   layer: "interrupted (layer)",
-  self: "interrupted (self)"
+  self: "interrupted (self)",
+  while: "interrupted (while)"
 }
 
 export const reasonTone: { readonly [R in Inspector.Reason]: "ok" | "bad" } = {
@@ -727,5 +728,6 @@ export const reasonTone: { readonly [R in Inspector.Reason]: "ok" | "bad" } = {
   switch: "bad",
   unmount: "bad",
   layer: "bad",
-  self: "bad"
+  self: "bad",
+  while: "bad"
 }

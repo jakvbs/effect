@@ -22,6 +22,10 @@ export interface Entry<A> {
   readonly mode: Command.Mode
   readonly status: Status
   readonly value: A
+  /** Predicate attached by `Step.runWhile`, when the run is scoped to the Model. */
+  readonly holds?: ((model: any) => boolean) | undefined
+  /** Whether an `awaiting` run is currently delivering its own reply (no held message). */
+  readonly delivering?: boolean | undefined
 }
 
 /**
@@ -115,6 +119,75 @@ export const next = <A>(
   if (group.some(holds)) return undefined
   return group.find((entry) => entry.status === "queued")
 }
+
+const predicates = new WeakMap<object, (model: any) => boolean>()
+
+/**
+ * Returns a shallow copy of `command` scoped to `holds`, leaving `Interrupt`
+ * commands untouched. Stored in a `WeakMap` so the command's own enumerable
+ * properties stay identical for assertions and serialization.
+ *
+ * @internal
+ */
+export const withPredicate = <C extends Command.Command<any, any>>(
+  command: C,
+  holds: (model: any) => boolean
+): C => {
+  if (command._tag === "Interrupt") return command
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(command)), command)
+  predicates.set(copy, holds)
+  return copy
+}
+
+/**
+ * Reads the `Step.runWhile` predicate attached to `command`, if any.
+ *
+ * @internal
+ */
+export const predicateOf = (
+  command: Command.Command<any, any>
+): ((model: any) => boolean) | undefined => predicates.get(command)
+
+/**
+ * Whether `command` may start for `model`: always `true` without a `runWhile`
+ * predicate, otherwise `holds(model)`.
+ *
+ * @internal
+ */
+export const holdsAt = (
+  command: Command.Command<any, any>,
+  model: unknown
+): boolean => {
+  const predicate = predicates.get(command)
+  return predicate === undefined || predicate(model)
+}
+
+/**
+ * Whether an in-flight entry should be interrupted for `model`. Skips runs
+ * that are already `stopping`, and `awaiting` runs currently delivering their
+ * own reply (`delivering: true`), so a reply that leaves its own phase logs
+ * `CommandEnded` instead of a spurious interrupt.
+ *
+ * @internal
+ */
+export const shouldInterrupt = <A>(
+  entry: Entry<A>,
+  model: unknown
+): boolean =>
+  entry.status !== "stopping" &&
+  entry.delivering !== true &&
+  entry.holds !== undefined &&
+  !entry.holds(model)
+
+/**
+ * The in-flight runs whose `Step.runWhile` predicate no longer holds for `model`.
+ *
+ * @internal
+ */
+export const expired = <A>(
+  inFlight: ReadonlyArray<Entry<A>>,
+  model: unknown
+): ReadonlyArray<Entry<A>> => inFlight.filter((entry) => shouldInterrupt(entry, model))
 
 /**
  * Returns the next awaiting run whose result is ready to deliver. Under

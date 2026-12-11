@@ -8952,4 +8952,365 @@ describe("Runtime", () => {
       )
     })
   })
+
+  describe("Step.runWhile", () => {
+    it.effect("interrupts an in-flight run with reason while when a model change leaves the phase", () =>
+      provideHost(Effect.gen(function*() {
+        const gate = yield* Deferred.make<string>()
+        const cleaned: Array<string> = []
+        const Model = UiSchema.TaggedEnum({
+          Idle: {},
+          Previewing: { mode: Schema.String },
+          Ready: { value: Schema.String }
+        })
+        const Message = UiSchema.TaggedEnum({
+          Start: { mode: Schema.String },
+          Got: { value: Schema.String },
+          Cancel: {}
+        })
+        const Preview = Command.make(
+          "Preview",
+          { args: { mode: Schema.String } },
+          ({ mode }) =>
+            Deferred.await(gate).pipe(
+              Effect.onInterrupt(() => Effect.sync(() => cleaned.push(mode))),
+              Effect.map((value) => Message.Got({ value }))
+            )
+        )
+        const Comp = Component.define({
+          name: "Previewer",
+          model: Model,
+          message: Message
+        }).make({
+          init: () => Model.Idle(),
+          update: {
+            Start: ($, { mode }) =>
+              $.set(Model.Previewing({ mode })).runWhile(
+                (m) => m._tag === "Previewing",
+                Preview.make({ mode })
+              ),
+            Got: ($, { value }) => $.set(Model.Ready({ value })),
+            Cancel: ($) => $.set(Model.Idle())
+          },
+          view: (h, model) => h.el("span", model._tag)
+        })
+
+        const root = yield* TestHost.mount(Comp, {})
+        yield* TestHost.settle
+        root.send(Message.Start({ mode: "append" }))
+        yield* TestHost.settle
+        assert.strictEqual(root.model()?._tag, "Previewing")
+
+        root.send(Message.Cancel())
+        yield* TestHost.settle
+        yield* Deferred.succeed(gate, "stale")
+        yield* TestHost.settle
+
+        assert.strictEqual(root.model()?._tag, "Idle")
+        assert.deepStrictEqual(cleaned, ["append"])
+        const updates = root.log().filter((entry): entry is MessageLog.Update => entry._tag === "Update")
+        const cut = root.log().find((entry): entry is MessageLog.CommandInterrupted =>
+          entry._tag === "CommandInterrupted"
+        )
+        assert.isDefined(cut)
+        assert.strictEqual(cut.reason, "while")
+        assert.strictEqual(cut.causedBy, updates[1]!.seq)
+      })))
+
+    it.effect("drops held messages on awaiting afterRefetch and queued runs without delivering stale replies", () => {
+      const refetchGate = Deferred.makeUnsafe<number>()
+      let fetchCount = 0
+      class Items extends Query.Service<Items>()("test/RunWhileItems", {
+        args: {},
+        success: Schema.Number,
+        staleTime: "30 seconds"
+      }) {}
+      const ItemsLive = Items.toLayer(() => {
+        fetchCount++
+        return fetchCount === 1 ? Effect.succeed(1) : Deferred.await(refetchGate)
+      })
+      const Model = UiSchema.TaggedEnum({
+        Idle: {},
+        Saving: {},
+        Saved: { tag: Schema.String }
+      })
+      const Message = UiSchema.TaggedEnum({
+        Start: {},
+        QueueSecond: {},
+        Saved: { tag: Schema.String },
+        Cancel: {}
+      })
+      class Save extends Command.Service<Save>()("test/RunWhileSave", {
+        args: { tag: Schema.String },
+        success: Message,
+        mode: "queue",
+        invalidates: () => [Items]
+      }) {}
+
+      const Comp = Component.define({
+        name: "Editor",
+        model: Model,
+        message: Message,
+        queries: { items: { query: Items, args: () => ({}) } }
+      }).make({
+        init: () => Model.Idle(),
+        update: {
+          Start: ($) =>
+            $.set(Model.Saving()).runWhile(
+              (m) => m._tag === "Saving",
+              Save.make({ tag: "first" }).pipe(Command.afterRefetch("5 seconds"))
+            ),
+          QueueSecond: ($) => $.run(Save.make({ tag: "second" })),
+          Saved: ($, { tag }) => $.set(Model.Saved({ tag })),
+          Cancel: ($) => $.set(Model.Idle())
+        },
+        view: (h, model) => h.el("span", model._tag)
+      })
+
+      return provideHost(
+        Effect.gen(function*() {
+          const root = yield* TestHost.mount(Comp, {})
+          yield* TestHost.settle
+          // First run finishes its fiber and awaits refetch; second run (not runWhile) queues its held reply behind it.
+          root.send(Message.Start())
+          yield* TestHost.settle
+          root.send(Message.QueueSecond())
+          yield* TestHost.settle
+          assert.strictEqual(root.model()?._tag, "Saving")
+
+          // Leaving Saving drops the held afterRefetch reply of "first" and unblocks "second".
+          root.send(Message.Cancel())
+          yield* TestHost.settle
+          yield* Deferred.succeed(refetchGate, 2)
+          yield* TestHost.settle
+
+          assert.deepStrictEqual(root.model(), Model.Saved({ tag: "second" }))
+          const interrupted = root.log().filter((entry): entry is MessageLog.CommandInterrupted =>
+            entry._tag === "CommandInterrupted"
+          )
+          assert.deepStrictEqual(interrupted.map((entry) => entry.reason), ["while"])
+          const ended = root.log().filter((entry): entry is MessageLog.CommandEnded => entry._tag === "CommandEnded")
+          assert.strictEqual(ended.length, 1)
+        }).pipe(
+          Effect.provide(Layer.merge(
+            ItemsLive,
+            Save.toLayer(({ tag }) => Effect.succeed(Message.Saved({ tag })))
+          )),
+          Effect.scoped
+        )
+      )
+    })
+
+    it.effect("records CommandEnded without a spurious CommandInterrupted when the run's own reply exits the phase", () =>
+      provideHost(Effect.gen(function*() {
+        const gate = yield* Deferred.make<number>()
+        const Model = UiSchema.TaggedEnum({
+          Idle: {},
+          Previewing: {},
+          Ready: { count: Schema.Number }
+        })
+        const Message = UiSchema.TaggedEnum({
+          Start: {},
+          Done: { count: Schema.Number }
+        })
+        const Preview = Command.make(
+          "Preview",
+          {},
+          () => Deferred.await(gate).pipe(Effect.map((count) => Message.Done({ count })))
+        )
+        const Comp = Component.define({
+          name: "SelfExit",
+          model: Model,
+          message: Message
+        }).make({
+          init: () => Model.Idle(),
+          update: {
+            Start: ($) => $.set(Model.Previewing()).runWhile((m) => m._tag === "Previewing", Preview.make()),
+            Done: ($, { count }) => $.set(Model.Ready({ count }))
+          },
+          view: (h, model) => h.el("span", model._tag)
+        })
+
+        const root = yield* TestHost.mount(Comp, {})
+        yield* TestHost.settle
+        root.send(Message.Start())
+        yield* TestHost.settle
+        yield* Deferred.succeed(gate, 42)
+        yield* TestHost.settle
+
+        assert.deepStrictEqual(root.model(), Model.Ready({ count: 42 }))
+        assert.notInclude(tags(root), "CommandInterrupted")
+        assert.include(tags(root), "CommandEnded")
+      })))
+
+    it.effect("does not start the run or register optimistic patches when holds is already false at start", () => {
+      let ran = 0
+      let seenPatched = false
+      class Count extends Query.Service<Count>()("test/RunWhileCount", {
+        args: {},
+        success: Schema.Number,
+        staleTime: "30 seconds"
+      }) {}
+      const Model = Schema.Struct({
+        active: Schema.Boolean
+      })
+      const Message = UiSchema.TaggedEnum({
+        CombinedCancel: {},
+        Done: {}
+      })
+      class PatchCount extends Command.Service<PatchCount>()("test/RunWhilePatchCount", {
+        args: {},
+        success: Message,
+        optimistic: () => [Count.patch({}, (n) => n + 100)]
+      }) {}
+
+      const Comp = Component.define({
+        name: "AlreadyFalse",
+        model: Model,
+        message: Message,
+        queries: { count: { query: Count, args: () => ({}) } }
+      }).make({
+        init: ($) => $.set({ active: false }).runWhile((m) => m.active, PatchCount.make()),
+        update: {
+          CombinedCancel: ($) =>
+            $.combine(
+              (s) => s.set({ active: true }).runWhile((m) => m.active, PatchCount.make()),
+              (s) => s.set({ active: false })
+            ),
+          Done: ($) => $.model
+        },
+        view: (h) => {
+          if (h.queries.count._tag === "Success" && h.queries.count.value === 101) {
+            seenPatched = true
+          }
+          return h.el("span", h.queries.count._tag === "Success" ? String(h.queries.count.value) : "loading")
+        }
+      })
+
+      return provideHost(
+        Effect.gen(function*() {
+          const root = yield* TestHost.mount(Comp, {})
+          yield* TestHost.settle
+          assert.strictEqual(root.text(), "1")
+          root.send(Message.CombinedCancel())
+          yield* TestHost.settle
+
+          assert.strictEqual(ran, 0)
+          assert.strictEqual(seenPatched, false)
+          assert.notInclude(tags(root), "CommandStarted")
+          assert.deepStrictEqual(
+            root.log().filter((entry): entry is MessageLog.CommandInterrupted => entry._tag === "CommandInterrupted")
+              .map((entry) => entry.reason),
+            ["while", "while"]
+          )
+        }).pipe(
+          Effect.provide(Layer.merge(
+            Count.toLayer(() => Effect.succeed(1)),
+            PatchCount.toLayer(() => {
+              ran++
+              return Effect.succeed(Message.Done())
+            })
+          )),
+          Effect.scoped
+        )
+      )
+    })
+
+    it.effect("composes with mode switch and waits for interrupted cleanup under mode queue", () =>
+      provideHost(Effect.gen(function*() {
+        const gates = new Map<string, Deferred.Deferred<void>>()
+        const cleanupGate = yield* Deferred.make<void>()
+        const events: Array<string> = []
+        const Model = UiSchema.TaggedEnum({
+          Idle: {},
+          Previewing: { query: Schema.String },
+          Done: { query: Schema.String }
+        })
+        const Message = UiSchema.TaggedEnum({
+          Preview: { query: Schema.String },
+          Cancel: {},
+          QueueFollowup: {},
+          Finished: { query: Schema.String }
+        })
+        const Fetch = Command.make(
+          "Fetch",
+          { args: { query: Schema.String }, mode: "switch" },
+          ({ query }) =>
+            Deferred.await(gates.get(query)!).pipe(
+              Effect.as(Message.Finished({ query }))
+            )
+        )
+        const Serial = Command.make(
+          "Serial",
+          { args: { id: Schema.String }, mode: "queue" },
+          ({ id }) =>
+            Effect.sync(() => events.push(`start:${id}`)).pipe(
+              Effect.andThen(
+                id === "first"
+                  ? Effect.never.pipe(
+                    Effect.onInterrupt(() =>
+                      Deferred.await(cleanupGate).pipe(
+                        Effect.andThen(Effect.sync(() => events.push("cleaned:first")))
+                      )
+                    )
+                  )
+                  : Effect.sync(() => events.push(`end:${id}`))
+              ),
+              Effect.as(Component.noop)
+            )
+        )
+        const Comp = Component.define({
+          name: "Compose",
+          model: Model,
+          message: Message
+        }).make({
+          init: () => Model.Idle(),
+          update: {
+            Preview: ($, { query }) =>
+              $.set(Model.Previewing({ query })).runWhile(
+                (m) => m._tag === "Previewing",
+                Fetch.make({ query })
+              ),
+            Cancel: ($) => $.set(Model.Idle()),
+            QueueFollowup: ($) =>
+              $.set(Model.Previewing({ query: "q" }))
+                .runWhile((m) => m._tag === "Previewing", Serial.make({ id: "first" }))
+                .run(Serial.make({ id: "second" })),
+            Finished: ($, { query }) => $.set(Model.Done({ query }))
+          },
+          view: (h, model) => h.el("span", model._tag)
+        })
+
+        gates.set("a", yield* Deferred.make<void>())
+        gates.set("b", yield* Deferred.make<void>())
+        const root = yield* TestHost.mount(Comp, {})
+        yield* TestHost.settle
+
+        // Previewing -> Previewing cuts earlier run with "switch".
+        root.send(Message.Preview({ query: "a" }))
+        yield* TestHost.settle
+        root.send(Message.Preview({ query: "b" }))
+        yield* TestHost.settle
+        // Previewing -> Idle cuts active run with "while".
+        root.send(Message.Cancel())
+        yield* TestHost.settle
+        assert.deepStrictEqual(
+          root.log().filter((entry): entry is MessageLog.CommandInterrupted => entry._tag === "CommandInterrupted").map(
+            (entry) => entry.reason
+          ),
+          ["switch", "while"]
+        )
+
+        // Queued run waits for the "while"-interrupted run's cleanup before starting.
+        root.send(Message.QueueFollowup())
+        yield* TestHost.settle
+        assert.deepStrictEqual(events, ["start:first"])
+        root.send(Message.Cancel())
+        yield* TestHost.settle
+        assert.deepStrictEqual(events, ["start:first"])
+        yield* Deferred.succeed(cleanupGate, undefined)
+        yield* TestHost.settle
+        assert.deepStrictEqual(events, ["start:first", "cleaned:first", "start:second", "end:second"])
+      })))
+  })
 })

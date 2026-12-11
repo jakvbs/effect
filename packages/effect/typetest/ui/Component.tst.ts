@@ -287,6 +287,59 @@ describe("Component", () => {
     })
   })
 
+  describe("$.runWhile", () => {
+    it("infers the exact Model type in holds and preserves command requirements and message checks", () => {
+      type Model = { readonly phase: "idle" | "previewing" }
+      type Msg = typeof Message.Type
+      const $ = null as unknown as Component.Update<Model, Msg, never, {}>
+      const step = $.runWhile((m) => {
+        expect(m).type.toBe<Model>()
+        return m.phase === "previewing"
+      }, CA.make())
+      expect(step).type.toBe<Component.Step<Model, Msg, never, CA, {}>>()
+      expect($.runWhile).type.toBeCallableWith((m: Model) => m.phase === "previewing", CA.make())
+      expect($.runWhile).type.toBeCallableWith(
+        (m: Model) => m.phase === "previewing",
+        CA.make().pipe(Command.asNoop)
+      )
+      expect($.runWhile).type.not.toBeCallableWith(
+        (m: Model) => m.phase === "previewing",
+        SaveTodo.make({ id: "", title: "", done: false })
+      )
+      expect($.runWhile).type.not.toBeCallableWith(
+        (m: Model) => m.phase,
+        CA.make()
+      )
+
+      const init = {} as
+        | Component.InitStep<Model, Msg, never>
+        | Component.InitStep<Model, Msg, never, CA>
+      expect(init.runWhile((m) => {
+        expect(m).type.toBe<Model>()
+        return m.phase === "previewing"
+      }, CB.make())).type.toBe<Component.InitStep<Model, Msg, never, CA | CB>>()
+
+      const C = Component.define({
+        name: "Scoped",
+        model: Schema.Struct({ phase: Schema.Literals(["idle", "previewing"]) }),
+        message: Message
+      }).make({
+        init: ($) =>
+          $.set({ phase: "previewing" }).runWhile((m) => {
+            expect(m).type.toBe<{ readonly phase: "idle" | "previewing" }>()
+            return m.phase === "previewing"
+          }, CA.make()),
+        update: {
+          X: ($) => $.evolve({ phase: "previewing" }).runWhile((m) => m.phase === "previewing", CB.make()),
+          Y: ($) => $.evolve({ phase: "idle" }),
+          Done: ($) => $.model
+        },
+        view: (h) => h.el("div")
+      })
+      expect<Component.Requirements<typeof C>>().type.toBe<CA | CB>()
+    })
+  })
+
   describe("provide", () => {
     it("removes what it provides and adds what the Layer needs", () => {
       const RowLive = Component.provide(TodoItem, [SaveTodo.layer])
