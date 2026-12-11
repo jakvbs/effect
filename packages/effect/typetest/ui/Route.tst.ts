@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect"
+import { Effect, type Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Feature, Head, Query, Route, Router, type Subscription, UiSchema } from "effect/ui"
 import { TestHost } from "effect/ui/testing"
@@ -118,6 +118,81 @@ describe("Route", () => {
       _tag: "Elsewhere",
       params: {},
       search: {}
+    })
+  })
+
+  it("extracts required and optional :name? path params and constrains their Schemas", () => {
+    expect<Route.PathParams<"/:locale?/docs/:slug">>().type.toBe<"locale" | "slug">()
+    expect<Route.OptionalPathParams<"/:locale?/docs/:slug">>().type.toBe<"locale">()
+    expect<Route.OptionalPathParams<"/people/:id">>().type.toBe<never>()
+    expect<Route.PathParams<"/">>().type.toBe<never>()
+
+    expect(Route.make).type.not.toBeCallableWith("/:locale?/docs")
+    expect(Route.make).type.not.toBeCallableWith("/:locale?/docs", { params: {} })
+    expect(Route.make).type.not.toBeCallableWith("/:locale?/docs", {
+      params: { locale: Schema.String }
+    })
+    expect(Route.make).type.not.toBeCallableWith("/:locale?/docs/:slug", {
+      params: { locale: Schema.optionalKey(Schema.String) }
+    })
+
+    expect(Route.make).type.toBeCallableWith("/:locale?/docs", {
+      params: { locale: Schema.optionalKey(Schema.String) }
+    })
+    expect(Route.make).type.toBeCallableWith("/:locale?/docs", {
+      params: { locale: Schema.optional(Schema.String) }
+    })
+    expect(Route.make).type.toBeCallableWith("/:locale?/docs", {
+      params: { locale: Schema.OptionFromOptionalKey(Schema.Literals(["pl", "de"])) }
+    })
+    expect(Route.make).type.toBeCallableWith("/:locale?/docs", {
+      params: {
+        locale: Schema.Literals(["en", "pl"]).pipe(
+          Schema.withDecodingDefaultKey(Effect.succeed("en" as const))
+        )
+      }
+    })
+    expect(Route.make).type.toBeCallableWith("/:locale?/docs/:slug", {
+      params: {
+        locale: Schema.OptionFromOptionalKey(Schema.Literals(["pl", "de"])),
+        slug: Schema.String
+      }
+    })
+
+    const OptionalRoutes = Route.union({
+      Home: Route.make("/:locale?", {
+        params: { locale: Schema.OptionFromOptionalKey(Schema.Literals(["pl", "de"])) }
+      }),
+      Doc: Route.make("/:locale?/docs/:slug", {
+        params: {
+          locale: Schema.optionalKey(Schema.Literals(["pl", "de"])),
+          slug: Schema.String
+        }
+      }),
+      Defaulted: Route.make("/:locale?/about", {
+        params: {
+          locale: Schema.Literals(["en", "pl"]).pipe(
+            Schema.withDecodingDefaultKey(Effect.succeed("en" as const))
+          )
+        }
+      })
+    })
+    expect(OptionalRoutes.Home()).type.toBe<{
+      readonly _tag: "Home"
+      readonly params: { readonly locale: Option.Option<"pl" | "de"> }
+      readonly search: {}
+    }>()
+    expect(OptionalRoutes.Home).type.toBeCallableWith()
+    expect(OptionalRoutes.Defaulted).type.toBeCallableWith()
+    expect(OptionalRoutes.Doc).type.toBeCallableWith({ params: { slug: "intro" } })
+    expect(OptionalRoutes.Doc).type.toBeCallableWith({ params: { locale: "pl", slug: "intro" } })
+    expect(OptionalRoutes.Doc).type.not.toBeCallableWith()
+    expect(OptionalRoutes.Doc).type.not.toBeCallableWith({ params: { locale: "pl" } })
+
+    Route.redirect("/:locale?/old/:id", (params) => {
+      expect(params.id).type.toBe<string>()
+      expect(params.locale).type.toBe<string | undefined>()
+      return { _tag: "Home" }
     })
   })
 })
