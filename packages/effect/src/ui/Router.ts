@@ -102,6 +102,7 @@ import * as Stream from "../Stream.ts"
 import type * as Types from "../Types.ts"
 import * as Command from "./Command.ts"
 import type * as Component from "./Component.ts"
+import * as childCore from "./internal/child.ts"
 import * as prefetchWalk from "./internal/prefetch.ts"
 import * as queryCore from "./internal/queryCore.ts"
 import * as routeRun from "./internal/routeRun.ts"
@@ -111,6 +112,7 @@ import { canonical, pairsWithout, withPairs } from "./internal/url.ts"
 import type * as Query from "./Query.ts"
 import type * as Route from "./Route.ts"
 import * as Subscription from "./Subscription.ts"
+import type * as View from "./View.ts"
 
 /**
  * Where the Router is: the route, its printed URL (path and search, under the
@@ -3004,6 +3006,195 @@ const static_ = (
       return Effect.succeed(routerContext(router))
     })
   )
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+/**
+ * Identifies a `Router.Pages` dispatch table.
+ *
+ * @stability experimental
+ * @category type ids
+ * @since 4.2.2
+ */
+export const PagesTypeId = "~effect/ui/Router/Pages" as const
+
+/**
+ * Identifies a `Router.Pages` dispatch table.
+ *
+ * @stability experimental
+ * @category type ids
+ * @since 4.2.2
+ */
+export type PagesTypeId = typeof PagesTypeId
+
+interface ErasedPageComponent {
+  readonly "Router.pages cannot accept an erased component (such as Component.Any) because its requirements would widen to any":
+    unique symbol
+}
+
+type NotErased<C> = 0 extends (1 & Component.Requirements<C>) ? ErasedPageComponent : unknown
+
+type PageEvents<Cs> = {
+  readonly [K in keyof Cs as [Component.Events<Cs[K]>] extends [never] ? never : K]: Component.Events<Cs[K]>
+}
+
+/**
+ * A declarative, exhaustive page table built by `Router.pages`.
+ *
+ * **Details**
+ *
+ * Call it in a component's `view` with `h` and `{ route }` (plus `context`
+ * when `Context` is not `void`) to render the matched route's component as a
+ * child. Read `.routes` and `.entries` to inspect the route-to-component map
+ * statically without rendering.
+ *
+ * @stability experimental
+ * @category models
+ * @since 4.2.2
+ */
+export interface Pages<U extends Routes, in Context, out R, in out Events = {}> {
+  readonly [PagesTypeId]: PagesTypeId
+  readonly routes: U
+  readonly entries: { readonly [K in U["Type"]["_tag"]]: Pages.Entry }
+  <Msg, RF = never>(
+    h: View.HelperBase<Msg, unknown>,
+    options:
+      & {
+        readonly route: U["Type"]
+        readonly fallback?: ((result: Component.Lazy.Result) => View.Content<NoInfer<Msg>, RF>) | undefined
+        readonly onEmit?:
+          | {
+            readonly [K in keyof Events]?:
+              | ((events: Events[K]) => NoInfer<Msg> | undefined)
+              | View.Child.EmitHandlers<Events[K], NoInfer<Msg>>
+          }
+          | undefined
+      }
+      & ([Context] extends [void] ? { readonly context?: undefined } : { readonly context: Context })
+  ): View.Child<Msg, R | RF>
+}
+
+/**
+ * Helper types for `Router.Pages`.
+ *
+ * @stability experimental
+ * @since 4.2.2
+ */
+export declare namespace Pages {
+  /**
+   * Any component a page entry can mount: a mountable component or a lazy one.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export type Target = Component.Mountable.Any | Component.Lazy.Any
+
+  /**
+   * Static metadata for one route entry in a `Router.Pages` table.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export interface Entry {
+    readonly tag: string
+    readonly route: Route.Any
+    readonly component: Target
+  }
+
+  /**
+   * Configuration for one route entry passed to `Router.pages`.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export type Input<Rt, Context, C> =
+    & {
+      readonly component: C & NotErased<NoInfer<C>>
+      readonly key?: ((route: Rt, context: Context) => string) | undefined
+    }
+    & ({} extends PageProps<NoInfer<C>>
+      ? { readonly props?: ((route: Rt, context: Context) => PageProps<NoInfer<C>>) | undefined }
+      : { readonly props: (route: Rt, context: Context) => PageProps<NoInfer<C>> })
+}
+
+/**
+ * Builds an exhaustive, declarative page table for a route union.
+ *
+ * **When to use**
+ *
+ * Use when a shell maps every route tag to a page component instead of a manual
+ * `routes.match(route, ...)` switch and you also want static access to the
+ * route-to-component table via `.routes` and `.entries`.
+ *
+ * **Details**
+ *
+ * Each route tag in `routes` requires an entry with `component`, optional
+ * `key` (defaulting to `routes.printPath(route)` so search-only changes keep
+ * the page mounted), and `props` (required when the component takes required
+ * props). Pass a `Context` type argument (`Router.pages<AppContext>()`) when
+ * `props` or `key` needs extra data from the shell's view.
+ *
+ * @stability experimental
+ * @category constructors
+ * @since 4.2.2
+ */
+export const pages = <Context = void>() =>
+<
+  U extends Routes & { readonly routes: Readonly<Record<string, Route.Any>> },
+  const Cs extends Readonly<Record<string, Pages.Target>>
+>(
+  routes: U,
+  entries:
+    & { readonly [K in keyof Cs]: Pages.Input<Extract<U["Type"], { readonly _tag: K }>, Context, Cs[K]> }
+    & { readonly [K in U["Type"]["_tag"]]: { readonly component: Pages.Target } }
+    & { readonly [K in Exclude<keyof Cs, U["Type"]["_tag"]>]: never }
+): Pages<U, Context, Component.Requirements<Cs[keyof Cs & U["Type"]["_tag"]]>, PageEvents<Cs>> => {
+  const input = entries as Readonly<Record<string, Pages.Input<any, any, any>>>
+  const meta: Record<string, Pages.Entry> = {}
+  for (const tag of Object.keys(routes.routes)) {
+    meta[tag] = Object.freeze({
+      tag,
+      route: routes.routes[tag]!,
+      component: input[tag]!.component
+    })
+  }
+  const frozenMeta = Object.freeze(meta)
+  const render = (
+    _h: View.HelperBase<any, unknown>,
+    options: {
+      readonly route: U["Type"]
+      readonly context?: Context
+      readonly fallback?: ((result: Component.Lazy.Result) => View.Content<any, any>) | undefined
+      readonly onEmit?: Readonly<Record<string, any>> | undefined
+    }
+  ): View.Child<any, any> => {
+    const tag = options.route._tag
+    const entry = input[tag]
+    if (entry === undefined) {
+      throw new Error(`Router.pages: no page entry for route tag "${tag}"`)
+    }
+    const key = entry.key !== undefined
+      ? entry.key(options.route, options.context)
+      : routes.printPath(options.route)
+    const props = entry.props !== undefined
+      ? entry.props(options.route, options.context)
+      : undefined
+    const onEmit = options.onEmit?.[tag]
+    return childCore.make(entry.component as any, {
+      key,
+      props,
+      onEmit,
+      fallback: options.fallback
+    })
+  }
+  return Object.assign(render, {
+    [PagesTypeId]: PagesTypeId,
+    routes,
+    entries: frozenMeta
+  }) as any
+}
 
 export {
   /**
