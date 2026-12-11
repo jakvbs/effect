@@ -146,3 +146,20 @@ describe("MarkdownParser types", () => {
     })
   })
 })
+
+describe("URL policy types", () => {
+  it("takes a string predicate and builds a document schema for it", () => {
+    const isAllowedUrl = Markdown.allowUrlSchemes(new Set(["https", "file"]))
+
+    expect(MarkdownParser.parseMarkdown("", { isAllowedUrl }))
+      .type.toBe<Result.Result<Markdown.Document, MarkdownParser.ParseError>>()
+    expect(MarkdownParser.parseMarkdownLenient).type.toBeCallableWith("", {
+      isAllowedUrl: (url: string) => url.startsWith("https:")
+    })
+    expect(MarkdownParser.parseMarkdown).type.not.toBeCallableWith("", {
+      isAllowedUrl: (url: number) => url > 0
+    })
+    expect(Markdown.documentSchema(isAllowedUrl))
+      .type.toBe<Schema.Codec<Markdown.Document, Markdown.DocumentEncoded>>()
+  })
+})

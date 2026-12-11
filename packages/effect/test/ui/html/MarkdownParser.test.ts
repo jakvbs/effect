@@ -495,6 +495,77 @@ describe("parseMarkdown", { concurrent: false }, () => {
     expect(document.blocks).toHaveLength(1)
   })
 
+  describe("isAllowedUrl", () => {
+    const link = (url: string, label = url) => ({
+      _tag: "Link",
+      url,
+      title: Option.none(),
+      content: [{ _tag: "Text", value: label }]
+    })
+    const inlines = (document: Markdown.Document) => {
+      const [block] = document.blocks
+      return block._tag === "Paragraph" ? block.content : []
+    }
+
+    it("rejects file URLs by default", () => {
+      expect(() => parseMarkdown("[main](file:///src/main.ts)")).toThrowError(
+        "Unsupported URL scheme in \"file:///src/main.ts\" (line 1). Link and image URLs may be relative, or use the http:, https:, mailto:, or tel: schemes."
+      )
+      expect(() => parseMarkdown("<file:///src/main.ts>")).toThrowError(/Unsupported URL scheme/)
+      expect(() => parseMarkdown("![logo](FILE:///logo.png)")).toThrowError(/Unsupported URL scheme/)
+    })
+
+    it("accepts the schemes a policy adds and keeps rejecting the rest", () => {
+      const isAllowedUrl = Markdown.allowUrlSchemes(["http", "https", "file"])
+
+      expect(
+        inlines(parseMarkdown("[main](file:///src/main.ts#L3) <FILE:///notes.md>", { isAllowedUrl }))
+      ).toStrictEqual([
+        link("file:///src/main.ts#L3", "main"),
+        { _tag: "Text", value: " " },
+        link("FILE:///notes.md")
+      ])
+      expect(() => parseMarkdown("[x](javascript:alert(1))", { isAllowedUrl })).toThrowError(
+        "Unsupported URL \"javascript:alert(1)\" (line 1). Link and image URLs must pass the isAllowedUrl policy."
+      )
+      expect(() => parseMarkdown("[x](vbscript:msgbox)", { isAllowedUrl })).toThrowError(/Unsupported URL/)
+      expect(() => parseMarkdown("[x](data:text/html,payload)", { isAllowedUrl })).toThrowError(/Unsupported URL/)
+      expect(() => parseMarkdown("[x](java&#9;script:alert(1))", { isAllowedUrl })).toThrowError(/Unsupported URL/)
+      expect(() => parseMarkdown("<mailto:team@example.com>", { isAllowedUrl })).toThrowError(/Unsupported URL/)
+      expect(() => parseMarkdown("<team@example.com>", { isAllowedUrl })).toThrowError(
+        /Unsupported URL "mailto:team@example.com"/
+      )
+    })
+
+    it("keeps prose autolinks that fail a custom predicate as text", () => {
+      const isAllowedUrl = (url: string) => url.startsWith("https://")
+
+      expect(
+        inlines(parseMarkdown("www.example.com, http://example.com, team@example.com", { isAllowedUrl }))
+      ).toStrictEqual([{ _tag: "Text", value: "www.example.com, http://example.com, team@example.com" }])
+      expect(inlines(parseMarkdown("See https://example.com.", { isAllowedUrl }))).toStrictEqual([
+        { _tag: "Text", value: "See " },
+        link("https://example.com"),
+        { _tag: "Text", value: "." }
+      ])
+      expect(() => parseMarkdown("[x](http://example.com)", { isAllowedUrl })).toThrowError(/Unsupported URL/)
+    })
+
+    it("recovers links that fail the policy as text in lenient parsing", () => {
+      const isAllowedUrl = Markdown.allowUrlSchemes(["file"])
+      const { document, problems } = parseMarkdownLenient(
+        "[main](file:///src/main.ts) and [site](https://example.com)",
+        { isAllowedUrl }
+      )
+
+      expect(inlines(document)).toStrictEqual([
+        link("file:///src/main.ts", "main"),
+        { _tag: "Text", value: " and [site](https://example.com)" }
+      ])
+      expect(problems.map((problem) => problem.line)).toStrictEqual([1])
+    })
+  })
+
   it("rejects YAML frontmatter when no frontmatter schema is configured", () => {
     expect(() => parseMarkdown(lines("---", "title: My Post", "---", "", "Prose."))).toThrowError(
       /Frontmatter is not supported/

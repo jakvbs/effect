@@ -6,8 +6,9 @@
  * `:Name[label]{key="value"}` inline islands. Strict parsing reports the
  * construct and line for unsupported syntax: raw HTML, reference links and
  * images, footnotes, leaf directive labels, a block island written inside
- * a line, nesting more than 100 levels deep, and URLs that fail
- * `Markdown.isAllowedUrl`. A bare `:name` in prose, such as `10:30`, is text.
+ * a line, nesting more than 100 levels deep, and URLs that fail the
+ * `isAllowedUrl` option, `Markdown.isAllowedUrl` by default. A bare `:name`
+ * in prose, such as `10:30`, is text.
  * HTML comments are omitted outside code.
  *
  * Block quotes, list items, container islands, emphasis, strong,
@@ -28,6 +29,7 @@
  */
 import * as Data from "../../Data.ts"
 import * as Option from "../../Option.ts"
+import type * as Predicate from "../../Predicate.ts"
 import * as Result from "../../Result.ts"
 import type * as Schema from "../../Schema.ts"
 import { parseDocument } from "./internal/markdown.ts"
@@ -83,6 +85,26 @@ export type FrontmatterDefinition = Markdown.IslandDefinition
  * frontmatter block is a problem. Strict parsing fails with the first problem;
  * lenient parsing returns diagnostics and recovers the document.
  *
+ * `isAllowedUrl` decides which link and image URLs a document may hold, and
+ * defaults to `Markdown.isAllowedUrl`. An inline link, image or `<...>`
+ * autolink whose URL fails it is a problem. A bare `www.`, `http://` or
+ * email autolink in prose whose URL fails it stays text. Build a policy with
+ * `Markdown.allowUrlSchemes`, and pass the same policy to
+ * `Markdown.documentSchema` to encode or decode the document.
+ *
+ * **Example** (Allowing `file:` links)
+ *
+ * ```ts import.meta.vitest
+ * import { Result } from "effect"
+ * import { Markdown, MarkdownParser } from "effect/ui/html"
+ *
+ * const source = "Open [main.ts](file:///src/main.ts)."
+ * const isAllowedUrl = Markdown.allowUrlSchemes(["http", "https", "mailto", "tel", "file"])
+ *
+ * Result.isSuccess(MarkdownParser.parseMarkdown(source)) // => false
+ * Result.isSuccess(MarkdownParser.parseMarkdown(source, { isAllowedUrl })) // => true
+ * ```
+ *
  * @stability experimental
  * @category models
  * @since 4.2.0
@@ -93,6 +115,7 @@ export interface Options<
   readonly islands?: Markdown.IslandDefinitions | undefined
   readonly inlineIslands?: Markdown.IslandDefinitions | undefined
   readonly frontmatter?: F | undefined
+  readonly isAllowedUrl?: Predicate.Predicate<string> | undefined
 }
 
 /**
@@ -149,8 +172,9 @@ export interface LenientParsed<A = unknown> extends Parsed<A> {
  *   document; valid fields decode through the schema into `frontmatter`, and
  *   invalid fields produce a diagnostic with `frontmatter` set to `None`.
  *
- * The document always decodes with the `Markdown.Document` schema, and raw
- * HTML is always a `Text` node, which `Markdown.view` renders escaped.
+ * The document always decodes with `Markdown.documentSchema(isAllowedUrl)`,
+ * which is `Markdown.Document` for the default policy, and raw HTML is
+ * always a `Text` node, which `Markdown.view` renders escaped.
  * `problems[0]` is the problem `parseMarkdown` fails with for the same source.
  *
  * **Gotchas**

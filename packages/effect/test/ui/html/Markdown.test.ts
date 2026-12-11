@@ -76,6 +76,53 @@ describe("decodeDocument", () => {
   })
 })
 
+describe("allowUrlSchemes", () => {
+  it("reads schemes like isAllowedUrl and allows only the listed ones", () => {
+    const isAllowed = Markdown.allowUrlSchemes(["HTTPS", "file"])
+
+    expect(
+      ["file:///a", "FiLe:///a", "fi\tle:///a", "\u0000file:///a", " https://a", "/a", "./a:b", "#a", "a"].filter(
+        (url) => !isAllowed(url)
+      )
+    ).toStrictEqual([])
+    expect(
+      ["http://a", "mailto:a@b.c", "javascript:alert(1)", "java\nscript:alert(1)", "data:x", "vbscript:x", "c:\\a"]
+        .filter(isAllowed)
+    ).toStrictEqual([])
+  })
+
+  it("matches isAllowedUrl for the default schemes", () => {
+    const isAllowed = Markdown.allowUrlSchemes(["http", "https", "mailto", "tel"])
+    const urls = ["https://a", "tel:1", "file:///a", "JAVASCRIPT:x", "\u0001data:x", "/a", "blob:x"]
+
+    expect(urls.map(isAllowed)).toStrictEqual(urls.map(Markdown.isAllowedUrl))
+    expect(urls.filter(Markdown.isAllowedUrl)).toStrictEqual(["https://a", "tel:1", "/a"])
+  })
+})
+
+describe("documentSchema", () => {
+  const isAllowedUrl = Markdown.allowUrlSchemes(["https", "file"])
+  const fileDocument = parseMarkdown("See [main](file:///src/main.ts).", { isAllowedUrl })
+
+  it("round-trips a document that passes its policy", () => {
+    const schema = Markdown.documentSchema(isAllowedUrl)
+    const encoded = Schema.encodeSync(schema)(fileDocument)
+
+    expect(Schema.decodeUnknownSync(schema)(encoded)).toStrictEqual(fileDocument)
+    expect(() => Schema.decodeUnknownSync(schema)(Markdown.encodeDocument(parseMarkdown("[a](mailto:a@b.c)"))))
+      .toThrowError(/Link and image URLs must pass the isAllowedUrl policy/)
+  })
+
+  it("keeps the default schemas rejecting what the default policy rejects", () => {
+    expect(Markdown.documentSchema(Markdown.isAllowedUrl)).toBe(Markdown.Document)
+    expect(() => Markdown.encodeDocument(fileDocument)).toThrowError(
+      /Unsupported URL scheme in "file:\/\/\/src\/main.ts"/
+    )
+    expect(() => Markdown.decodeDocument(Schema.encodeSync(Markdown.documentSchema(isAllowedUrl))(fileDocument)))
+      .toThrowError(/Unsupported URL scheme/)
+  })
+})
+
 const spyWarn = Effect.acquireRelease(
   Effect.sync(() => vi.spyOn(console, "warn").mockImplementation(() => undefined)),
   (spy) => Effect.sync(() => spy.mockRestore())
@@ -135,6 +182,29 @@ it.layer(TestHost.layer())("view", (it) => {
           "<ul><li><p>one</p></li><li><p>two</p></li></ul>" +
           "<ol start=\"3\"><li><p>three</p></li><li><p>four</p></li></ol>" +
           "<hr></div>"
+      )
+    }))
+
+  it.effect("renders links a custom policy allows, through the Link view", () =>
+    Effect.gen(function*() {
+      const document = parseMarkdown("[main](file:///src/main.ts#L3) and [x](javascript:alert(1))", {
+        isAllowedUrl: () => true
+      })
+
+      assert.strictEqual(
+        yield* render(document),
+        "<div><p><a href=\"file:///src/main.ts#L3\">main</a> and <a>x</a></p></div>"
+      )
+      assert.strictEqual(
+        yield* render(document, {
+          views: {
+            Link: (h, link, content) =>
+              link.url.startsWith("file:")
+                ? h.a.attr("href", link.url).attr("data-path", link.url.slice("file://".length)).children(content)
+                : h.span.children(content)
+          }
+        }),
+        "<div><p><a href=\"file:///src/main.ts#L3\" data-path=\"/src/main.ts#L3\">main</a> and <span>x</span></p></div>"
       )
     }))
 
