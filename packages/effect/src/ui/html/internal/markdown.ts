@@ -1,4 +1,5 @@
 import * as Option from "../../../Option.ts"
+import type * as Predicate from "../../../Predicate.ts"
 import * as Result from "../../../Result.ts"
 import * as Schema from "../../../Schema.ts"
 import type * as SchemaIssue from "../../../SchemaIssue.ts"
@@ -14,6 +15,7 @@ interface Problem {
 }
 
 interface Options {
+  readonly isAllowedUrl?: Predicate.Predicate<string> | undefined
   readonly island?:
     | ((
       name: string,
@@ -347,9 +349,10 @@ const tidy = (nodes: ReadonlyArray<RawInline>, keepLiteral = false): Array<RawIn
 const reEmailLocal = /[-.\w+]/
 const reEmailDomain = /[-\w]+(?:\.[-\w]+)+/y
 
-const emails = (node: RawInline): Array<RawInline> => {
+// An address whose `mailto:` URL fails the policy stays text.
+const emails = (node: RawInline, isAllowed: Predicate.Predicate<string>): Array<RawInline> => {
   if ("content" in node && node._tag !== "Link") {
-    return [{ ...node, content: node.content.flatMap(emails) }]
+    return [{ ...node, content: node.content.flatMap((child) => emails(child, isAllowed)) }]
   }
   if (node._tag !== "Text" || node.literal) {
     return [node]
@@ -373,7 +376,7 @@ const emails = (node: RawInline): Array<RawInline> => {
     const after = value[from]
     if (
       before === "/" || /[-\d_]$/.test(domain) || after === "-" ||
-      after === "_"
+      after === "_" || !isAllowed("mailto:" + value.slice(start, from))
     ) {
       continue
     }
@@ -405,6 +408,8 @@ const parse = (
   input: string,
   options: Options = {}
 ): { readonly document: Markdown.Document; readonly problems: ReadonlyArray<Problem> } => {
+  const isAllowed = options.isAllowedUrl ?? isAllowedUrl
+  const withEmails = (node: RawInline) => emails(node, isAllowed)
   const problems: Array<Problem> = []
   const report = (type: keyof typeof guidance, line: number, column = 0) =>
     problems.push({ line, column, message: unsupported(type, line) })
@@ -1172,11 +1177,11 @@ const parse = (
       return subject.slice(start, end)
     }
     const disallowed = (url: string, index: number): boolean => {
-      if (isAllowedUrl(url)) {
+      if (isAllowed(url)) {
         return false
       }
       const line = lineAt(index)
-      problems.push({ line, column: index, message: unsupportedUrl(url, line) })
+      problems.push({ line, column: index, message: unsupportedUrl(url, line, isAllowed) })
       return true
     }
     let hasLiteral = false
@@ -1587,7 +1592,12 @@ const parse = (
       text(ticks)
     }
     const angle = () => {
+      const start = pos
       const email = match(reEmailAutolink)
+      if (email !== null && disallowed("mailto:" + email[1], start)) {
+        text(email[0], true)
+        return
+      }
       if (email !== null) {
         nodes.push({
           _tag: "Link",
@@ -1597,7 +1607,6 @@ const parse = (
         })
         return
       }
-      const start = pos
       const uri = match(reUriAutolink)
       if (uri !== null && disallowed(uri[1], start)) {
         text(uri[0], true)
@@ -1715,9 +1724,15 @@ const parse = (
       }
       const source = subject.slice(pos, end)
       pos = end
+      const url = (scheme.length === 4 ? "http://" : "") + source
+      // Unlike an explicit link, prose that fails the policy stays text without a problem.
+      if (!isAllowed(url)) {
+        text(source, true)
+        return
+      }
       const link: RawInline = {
         _tag: "Link",
-        url: (scheme.length === 4 ? "http://" : "") + source,
+        url,
         title: Option.none(),
         content: [{ _tag: "Text", value: source }]
       }
@@ -1853,7 +1868,7 @@ const parse = (
       }
     }
     processEmphasis(null, 0)
-    return hasLiteral ? tidy(tidy(nodes, true).flatMap(emails)) : tidy(nodes).flatMap(emails)
+    return hasLiteral ? tidy(tidy(nodes, true).flatMap(withEmails)) : tidy(nodes).flatMap(withEmails)
   }
 
   const content = (block: BlockNode, paragraph = false) => {
@@ -2208,7 +2223,7 @@ export const parseDocument = <
   readonly problems: ReadonlyArray<MarkdownParser.Problem>
 } => {
   checkOptions(options)
-  const { frontmatter: schema, inlineIslands, islands } = options
+  const { frontmatter: schema, inlineIslands, islands, isAllowedUrl: isAllowed } = options
   const source = stripBom(input)
   const split = splitFrontmatter(source)
   const problems: Array<MarkdownParser.Problem> = []
@@ -2228,6 +2243,7 @@ export const parseDocument = <
     }
   }
   const parsed = parse(body, {
+    isAllowedUrl: isAllowed,
     island: islands === undefined && inlineIslands === undefined
       ? undefined
       : islandCheck(islands ?? {}, inlineIslands ?? {})

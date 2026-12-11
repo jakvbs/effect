@@ -40,8 +40,59 @@ import type * as Html from "./Html.ts"
 import { scheme } from "./internal/url.ts"
 
 /**
+ * Builds a URL policy that allows relative link and image URLs, and absolute
+ * ones whose scheme is in `schemes`.
+ *
+ * **When to use**
+ *
+ * Use to allow more schemes than `isAllowedUrl`, such as `file:` links in an
+ * app that opens local files. Pass the policy to the parser's
+ * `isAllowedUrl` option and to `documentSchema`.
+ *
+ * **Details**
+ *
+ * Schemes are written without the colon and match in any case. The scheme
+ * of a URL is read as `isAllowedUrl` reads it, ignoring ASCII control
+ * characters and spaces.
+ *
+ * **Gotchas**
+ *
+ * Every listed scheme is trusted as given, so list only schemes that are
+ * safe to follow from your page. The `Html` renderers still drop
+ * `javascript:` and `vbscript:` URLs from `href` and `src`.
+ *
+ * **Example** (Allowing `file:` links)
+ *
+ * ```ts import.meta.vitest
+ * import { Markdown } from "effect/ui/html"
+ *
+ * const isAllowed = Markdown.allowUrlSchemes(["http", "https", "file"])
+ *
+ * isAllowed("file:///src/main.ts") // => true
+ * isAllowed("FILE:///src/main.ts") // => true
+ * isAllowed("./notes.md") // => true
+ * isAllowed("mailto:team@example.com") // => false
+ * isAllowed("java\tscript:alert(1)") // => false
+ * ```
+ *
+ * @stability experimental
+ * @category predicates
+ * @since 4.2.2
+ */
+export const allowUrlSchemes = (
+  schemes: Iterable<string>
+): Predicate.Predicate<string> => {
+  const allowed = new Set(Array.from(schemes, (name) => name.toLowerCase()))
+  return (url) => {
+    const found = scheme(url)
+    return found === undefined || allowed.has(found)
+  }
+}
+
+/**
  * Whether a link or image URL is allowed in a document: relative, or with the
- * `http:`, `https:`, `mailto:` or `tel:` scheme.
+ * `http:`, `https:`, `mailto:` or `tel:` scheme. This is the default URL
+ * policy of the parser and the document schemas.
  *
  * **Details**
  *
@@ -49,21 +100,34 @@ import { scheme } from "./internal/url.ts"
  * as browsers ignore them, so `java\tscript:` is rejected like
  * `javascript:`.
  *
+ * @see {@link allowUrlSchemes} to allow other schemes.
  * @stability experimental
  * @category predicates
  * @since 4.2.0
  */
-export const isAllowedUrl = (url: string): boolean => {
-  const found = scheme(url)
-  return found === undefined || found === "http" || found === "https" ||
-    found === "mailto" || found === "tel"
-}
+export const isAllowedUrl: (url: string) => boolean = allowUrlSchemes([
+  "http",
+  "https",
+  "mailto",
+  "tel"
+])
 
 /** @internal */
-export const unsupportedUrl = (url: string, line?: number): string =>
-  `Unsupported URL scheme in "${url}"${
-    line === undefined ? "" : ` (line ${line})`
-  }. Link and image URLs may be relative, or use the http:, https:, mailto:, or tel: schemes.`
+export const unsupportedUrl = (
+  url: string,
+  line: number | undefined,
+  isAllowed: Predicate.Predicate<string>
+): string => {
+  const at = line === undefined ? "" : ` (line ${line})`
+  return isAllowed === isAllowedUrl
+    ? `Unsupported URL scheme in "${url}"${at}. Link and image URLs may be relative, or use the http:, https:, mailto:, or tel: schemes.`
+    : `Unsupported URL "${url}"${at}. Link and image URLs must pass the isAllowedUrl policy.`
+}
+
+const urlSchema = (isAllowed: Predicate.Predicate<string>): Schema.String =>
+  Schema.String.check(
+    Schema.makeFilter((url: string) => isAllowed(url) || unsupportedUrl(url, undefined, isAllowed))
+  )
 
 /**
  * A link or image URL that passes `isAllowedUrl`.
@@ -72,9 +136,7 @@ export const unsupportedUrl = (url: string, line?: number): string =>
  * @category schemas
  * @since 4.2.0
  */
-export const Url: Schema.String = Schema.String.check(
-  Schema.makeFilter((url: string) => isAllowedUrl(url) || unsupportedUrl(url))
-)
+export const Url: Schema.String = urlSchema(isAllowedUrl)
 
 const OptionalString = Schema.OptionFromNullOr(Schema.String)
 
@@ -150,7 +212,8 @@ export interface Strikethrough {
 }
 
 /**
- * A link. Its `url` passes `isAllowedUrl`.
+ * A link. Its `url` passes the URL policy of the parser or schema that
+ * produced it, `isAllowedUrl` by default.
  *
  * @stability experimental
  * @category models
@@ -164,8 +227,9 @@ export interface Link {
 }
 
 /**
- * An image. Its `url` passes `isAllowedUrl`, and `alt` is the plain
- * text of its description.
+ * An image. Its `url` passes the URL policy of the parser or schema that
+ * produced it, `isAllowedUrl` by default, and `alt` is the plain text of its
+ * description.
  *
  * @stability experimental
  * @category models
@@ -437,6 +501,83 @@ export interface Document {
  */
 export type DocumentEncoded = Encoded<Document>
 
+const makeSchemas = (url: Schema.String) => {
+  const inline: Schema.Codec<Inline, InlineEncoded> = Schema.suspend(() =>
+    Schema.Union([
+      Schema.TaggedStruct("Text", { value: Schema.String }),
+      Schema.TaggedStruct("InlineCode", { value: Schema.String }),
+      Schema.TaggedStruct("HardBreak", {}),
+      Schema.TaggedStruct("Emphasis", { content: Schema.Array(inline) }),
+      Schema.TaggedStruct("Strong", { content: Schema.Array(inline) }),
+      Schema.TaggedStruct("Strikethrough", { content: Schema.Array(inline) }),
+      Schema.TaggedStruct("Link", {
+        url,
+        title: OptionalString,
+        content: Schema.Array(inline)
+      }),
+      Schema.TaggedStruct("Image", {
+        url,
+        alt: Schema.String,
+        title: OptionalString
+      }),
+      Schema.TaggedStruct("InlineIsland", {
+        name: Schema.String,
+        attributes: Schema.Record(Schema.String, Schema.String),
+        content: Schema.Array(inline)
+      })
+    ])
+  )
+  const tableRow = Schema.TaggedStruct("TableRow", {
+    cells: Schema.Array(
+      Schema.TaggedStruct("TableCell", { content: Schema.Array(inline) })
+    )
+  })
+  const block: Schema.Codec<Block, BlockEncoded> = Schema.suspend(() =>
+    Schema.Union([
+      Schema.TaggedStruct("Heading", {
+        level: Schema.Literals([1, 2, 3, 4, 5, 6]),
+        content: Schema.Array(inline)
+      }),
+      Schema.TaggedStruct("Paragraph", { content: Schema.Array(inline) }),
+      Schema.TaggedStruct("CodeBlock", {
+        language: OptionalString,
+        meta: OptionalString,
+        value: Schema.String
+      }),
+      Schema.TaggedStruct("List", {
+        isOrdered: Schema.Boolean,
+        startNumber: Schema.OptionFromNullOr(Schema.Number),
+        items: Schema.NonEmptyArray(
+          Schema.TaggedStruct("ListItem", {
+            checked: Schema.OptionFromNullOr(Schema.Boolean),
+            blocks: Schema.Array(block)
+          })
+        )
+      }),
+      Schema.TaggedStruct("Blockquote", { blocks: Schema.Array(block) }),
+      Schema.TaggedStruct("ThematicBreak", {}),
+      Schema.TaggedStruct("Table", {
+        alignments: Schema.Array(
+          Schema.Literals(["None", "Left", "Center", "Right"])
+        ),
+        headerRow: tableRow,
+        bodyRows: Schema.Array(tableRow)
+      }),
+      Schema.TaggedStruct("Island", {
+        name: Schema.String,
+        attributes: Schema.Record(Schema.String, Schema.String),
+        blocks: Schema.Array(block)
+      })
+    ])
+  )
+  const document: Schema.Codec<Document, DocumentEncoded> = Schema.Struct({
+    blocks: Schema.Array(block)
+  })
+  return { inline, block, document }
+}
+
+const schemas = makeSchemas(Url)
+
 /**
  * The schema of an inline node.
  *
@@ -444,37 +585,7 @@ export type DocumentEncoded = Encoded<Document>
  * @category schemas
  * @since 4.2.0
  */
-export const Inline: Schema.Codec<Inline, InlineEncoded> = Schema.suspend(() =>
-  Schema.Union([
-    Schema.TaggedStruct("Text", { value: Schema.String }),
-    Schema.TaggedStruct("InlineCode", { value: Schema.String }),
-    Schema.TaggedStruct("HardBreak", {}),
-    Schema.TaggedStruct("Emphasis", { content: Schema.Array(Inline) }),
-    Schema.TaggedStruct("Strong", { content: Schema.Array(Inline) }),
-    Schema.TaggedStruct("Strikethrough", { content: Schema.Array(Inline) }),
-    Schema.TaggedStruct("Link", {
-      url: Url,
-      title: OptionalString,
-      content: Schema.Array(Inline)
-    }),
-    Schema.TaggedStruct("Image", {
-      url: Url,
-      alt: Schema.String,
-      title: OptionalString
-    }),
-    Schema.TaggedStruct("InlineIsland", {
-      name: Schema.String,
-      attributes: Schema.Record(Schema.String, Schema.String),
-      content: Schema.Array(Inline)
-    })
-  ])
-)
-
-const TableRowSchema = Schema.TaggedStruct("TableRow", {
-  cells: Schema.Array(
-    Schema.TaggedStruct("TableCell", { content: Schema.Array(Inline) })
-  )
-})
+export const Inline: Schema.Codec<Inline, InlineEncoded> = schemas.inline
 
 /**
  * The schema of a block node.
@@ -483,55 +594,60 @@ const TableRowSchema = Schema.TaggedStruct("TableRow", {
  * @category schemas
  * @since 4.2.0
  */
-export const Block: Schema.Codec<Block, BlockEncoded> = Schema.suspend(() =>
-  Schema.Union([
-    Schema.TaggedStruct("Heading", {
-      level: Schema.Literals([1, 2, 3, 4, 5, 6]),
-      content: Schema.Array(Inline)
-    }),
-    Schema.TaggedStruct("Paragraph", { content: Schema.Array(Inline) }),
-    Schema.TaggedStruct("CodeBlock", {
-      language: OptionalString,
-      meta: OptionalString,
-      value: Schema.String
-    }),
-    Schema.TaggedStruct("List", {
-      isOrdered: Schema.Boolean,
-      startNumber: Schema.OptionFromNullOr(Schema.Number),
-      items: Schema.NonEmptyArray(
-        Schema.TaggedStruct("ListItem", {
-          checked: Schema.OptionFromNullOr(Schema.Boolean),
-          blocks: Schema.Array(Block)
-        })
-      )
-    }),
-    Schema.TaggedStruct("Blockquote", { blocks: Schema.Array(Block) }),
-    Schema.TaggedStruct("ThematicBreak", {}),
-    Schema.TaggedStruct("Table", {
-      alignments: Schema.Array(
-        Schema.Literals(["None", "Left", "Center", "Right"])
-      ),
-      headerRow: TableRowSchema,
-      bodyRows: Schema.Array(TableRowSchema)
-    }),
-    Schema.TaggedStruct("Island", {
-      name: Schema.String,
-      attributes: Schema.Record(Schema.String, Schema.String),
-      blocks: Schema.Array(Block)
-    })
-  ])
-)
+export const Block: Schema.Codec<Block, BlockEncoded> = schemas.block
 
 /**
- * The schema of a `Document`, with its JSON form as the encoded side.
+ * The schema of a `Document`, with its JSON form as the encoded side. Its
+ * link and image URLs pass `isAllowedUrl`.
  *
+ * @see {@link documentSchema} for another URL policy.
  * @stability experimental
  * @category schemas
  * @since 4.2.0
  */
-export const Document: Schema.Codec<Document, DocumentEncoded> = Schema.Struct({
-  blocks: Schema.Array(Block)
-})
+export const Document: Schema.Codec<Document, DocumentEncoded> = schemas.document
+
+/**
+ * Builds the schema of a `Document` whose link and image URLs pass
+ * `isAllowed` instead of `isAllowedUrl`.
+ *
+ * **When to use**
+ *
+ * Use to encode or decode documents parsed with the same policy in the
+ * parser's `isAllowedUrl` option, because `Document`, `decodeDocument` and
+ * `encodeDocument` reject URLs that fail `isAllowedUrl`.
+ *
+ * **Details**
+ *
+ * Passing `isAllowedUrl` returns `Document`. Build the schema once and reuse
+ * it, as each call builds a new one.
+ *
+ * **Example** (Round-tripping a document with `file:` links)
+ *
+ * ```ts import.meta.vitest
+ * import { Result, Schema } from "effect"
+ * import { Markdown, MarkdownParser } from "effect/ui/html"
+ *
+ * const isAllowedUrl = Markdown.allowUrlSchemes(["http", "https", "file"])
+ * const LocalDocument = Markdown.documentSchema(isAllowedUrl)
+ *
+ * const document = Result.getOrThrow(
+ *   MarkdownParser.parseMarkdown("See [main.ts](file:///src/main.ts).", { isAllowedUrl })
+ * )
+ * const json = Schema.encodeSync(LocalDocument)(document)
+ *
+ * Schema.decodeUnknownSync(LocalDocument)(json).blocks.length // => 1
+ * Schema.is(Markdown.Document)(document) // => false
+ * ```
+ *
+ * @stability experimental
+ * @category schemas
+ * @since 4.2.2
+ */
+export const documentSchema = (
+  isAllowed: Predicate.Predicate<string>
+): Schema.Codec<Document, DocumentEncoded> =>
+  isAllowed === isAllowedUrl ? Document : makeSchemas(urlSchema(isAllowed)).document
 
 const decodeUncached = Schema.decodeUnknownSync(Document)
 const decoded = new WeakMap<object, Document>()
