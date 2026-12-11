@@ -507,4 +507,354 @@ describe("Route", () => {
       Effect.map(() => assert.deepStrictEqual(history.entries(), ["/%5Cevil.com"]))
     )
   })
+
+  it("supports optional :name? path segments across all optional Schema shapes", () => {
+    const Locale = Schema.Literals(["pl", "de"])
+    const DefaultedLocale = Schema.Literals(["en", "pl"]).pipe(
+      Schema.withDecodingDefaultKey(Effect.succeed("en" as const))
+    )
+    const routes = Route.union({
+      OptionalKey: Route.make("/:locale?/opt-key", {
+        params: { locale: Schema.optionalKey(Locale) }
+      }),
+      Optional: Route.make("/:locale?/opt", {
+        params: { locale: Schema.optional(Locale) }
+      }),
+      OptionKey: Route.make("/:locale?/option", {
+        params: { locale: Schema.OptionFromOptionalKey(Locale) }
+      }),
+      Defaulted: Route.make("/:locale?/defaulted", {
+        params: { locale: DefaultedLocale }
+      })
+    })
+
+    // optionalKey
+    assert.deepStrictEqual(routes.OptionalKey(), { _tag: "OptionalKey", params: {}, search: {} })
+    assert.deepStrictEqual(parse(routes, "/opt-key"), { _tag: "OptionalKey", params: {}, search: {} })
+    assert.deepStrictEqual(parse(routes, "/pl/opt-key"), {
+      _tag: "OptionalKey",
+      params: { locale: "pl" },
+      search: {}
+    })
+    assert.strictEqual(routes.print(routes.OptionalKey()), "/opt-key")
+    assert.strictEqual(routes.print(routes.OptionalKey({ params: { locale: "pl" } })), "/pl/opt-key")
+
+    // optional
+    assert.deepStrictEqual(routes.Optional(), { _tag: "Optional", params: {}, search: {} })
+    assert.deepStrictEqual(parse(routes, "/opt"), { _tag: "Optional", params: {}, search: {} })
+    assert.deepStrictEqual(parse(routes, "/de/opt"), {
+      _tag: "Optional",
+      params: { locale: "de" },
+      search: {}
+    })
+    assert.strictEqual(routes.print(routes.Optional()), "/opt")
+    assert.strictEqual(routes.print(routes.Optional({ params: { locale: undefined } })), "/opt")
+    assert.strictEqual(routes.print(routes.Optional({ params: { locale: "de" } })), "/de/opt")
+
+    // OptionFromOptionalKey
+    assert.deepStrictEqual(routes.OptionKey(), {
+      _tag: "OptionKey",
+      params: { locale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/option"), {
+      _tag: "OptionKey",
+      params: { locale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/pl/option"), {
+      _tag: "OptionKey",
+      params: { locale: Option.some("pl") },
+      search: {}
+    })
+    assert.strictEqual(routes.print(routes.OptionKey()), "/option")
+    assert.strictEqual(
+      routes.print(routes.OptionKey({ params: { locale: Option.some("pl") } })),
+      "/pl/option"
+    )
+
+    // withDecodingDefaultKey
+    assert.deepStrictEqual(routes.Defaulted(), {
+      _tag: "Defaulted",
+      params: { locale: "en" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/defaulted"), {
+      _tag: "Defaulted",
+      params: { locale: "en" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/pl/defaulted"), {
+      _tag: "Defaulted",
+      params: { locale: "pl" },
+      search: {}
+    })
+    assert.strictEqual(routes.print(routes.Defaulted()), "/defaulted")
+    assert.strictEqual(routes.print(routes.Defaulted({ params: { locale: "en" } })), "/defaulted")
+    assert.strictEqual(routes.print(routes.Defaulted({ params: { locale: "pl" } })), "/pl/defaulted")
+  })
+
+  it("ranks, backtracks, and respects declaration order for optional :name? segments", () => {
+    const Locale = Schema.Literals(["pl", "de"])
+    const BlogLocale = Schema.Literals(["pl"])
+    const routes = Route.union({
+      Home: Route.make("/:locale?", {
+        params: { locale: Schema.OptionFromOptionalKey(Locale) }
+      }),
+      Docs: Route.make("/:locale?/docs", {
+        params: { locale: Schema.OptionFromOptionalKey(Locale) }
+      }),
+      Files: Route.make("/:locale?/files/*", {
+        params: { locale: Schema.OptionFromOptionalKey(Locale) }
+      }),
+      BlogIndex: Route.make("/blog/:blogLocale?", {
+        params: { blogLocale: Schema.OptionFromOptionalKey(BlogLocale) }
+      }),
+      BlogPost: Route.make("/blog/:blogLocale?/:slug", {
+        params: { blogLocale: Schema.OptionFromOptionalKey(BlogLocale), slug: Schema.String }
+      }),
+      NotFound: Route.make("/*")
+    })
+
+    // Root and static-over-param ranking
+    assert.deepStrictEqual(parse(routes, "/"), {
+      _tag: "Home",
+      params: { locale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/pl"), {
+      _tag: "Home",
+      params: { locale: Option.some("pl") },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/docs"), {
+      _tag: "Docs",
+      params: { locale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/de/docs"), {
+      _tag: "Docs",
+      params: { locale: Option.some("de") },
+      search: {}
+    })
+
+    // Backtracking / fall-through when optional param fails to decode
+    assert.deepStrictEqual(parse(routes, "/unknown"), {
+      _tag: "NotFound",
+      params: { "*": "unknown" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/fr/docs"), {
+      _tag: "NotFound",
+      params: { "*": "fr/docs" },
+      search: {}
+    })
+
+    // Trailing * combined with optional prefix and catch-all unchanged
+    assert.deepStrictEqual(parse(routes, "/files/a/b"), {
+      _tag: "Files",
+      params: { locale: Option.none(), "*": "a/b" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/pl/files/a/b"), {
+      _tag: "Files",
+      params: { locale: Option.some("pl"), "*": "a/b" },
+      search: {}
+    })
+    assert.strictEqual(routes.print(routes.Files({ params: { "*": "a/b" } })), "/files/a/b")
+    assert.strictEqual(
+      routes.print(routes.Files({ params: { locale: Option.some("pl"), "*": "a/b" } })),
+      "/pl/files/a/b"
+    )
+    assert.isTrue(Option.getOrThrow(routes.resolve("/nope/here")).notFound)
+
+    // Tie ordering: /blog/:blogLocale? declared before /blog/:blogLocale?/:slug
+    assert.deepStrictEqual(parse(routes, "/blog"), {
+      _tag: "BlogIndex",
+      params: { blogLocale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/blog/pl"), {
+      _tag: "BlogIndex",
+      params: { blogLocale: Option.some("pl") },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/blog/hello"), {
+      _tag: "BlogPost",
+      params: { blogLocale: Option.none(), slug: "hello" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/blog/pl/hello"), {
+      _tag: "BlogPost",
+      params: { blogLocale: Option.some("pl"), slug: "hello" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/blog/fr/hello"), {
+      _tag: "NotFound",
+      params: { "*": "blog/fr/hello" },
+      search: {}
+    })
+    for (const url of ["/", "/pl", "/docs", "/de/docs", "/blog", "/blog/pl", "/blog/hello", "/blog/pl/hello"]) {
+      assert.strictEqual(routes.print(Option.getOrThrow(routes.parse(url))), url)
+    }
+  })
+
+  it("supports root /:locale? under /docs/ and # bases, subset, and redirect", () => {
+    const Locale = Schema.Literals(["pl", "de"])
+    const routes = Route.union(
+      {
+        Home: Route.make("/:locale?", {
+          params: { locale: Schema.OptionFromOptionalKey(Locale) }
+        }),
+        Docs: Route.make("/:locale?/docs/:slug", {
+          params: { locale: Schema.OptionFromOptionalKey(Locale), slug: Schema.String }
+        }),
+        NotFound: Route.make("/*")
+      },
+      Route.redirect("/:locale?/legacy/:slug", (params) => ({
+        _tag: "Docs",
+        params: {
+          locale: params.locale !== undefined ? Option.some(params.locale) : Option.none(),
+          slug: params.slug
+        },
+        search: {}
+      }))
+    )
+
+    // Redirect with optional segment absent and present
+    assert.deepStrictEqual(Option.getOrThrow(routes.resolve("/legacy/intro")), {
+      route: { _tag: "Docs", params: { locale: Option.none(), slug: "intro" }, search: {} },
+      redirected: true,
+      notFound: false,
+      invalid: []
+    })
+    assert.deepStrictEqual(Option.getOrThrow(routes.resolve("/pl/legacy/intro")), {
+      route: { _tag: "Docs", params: { locale: Option.some("pl" as const), slug: "intro" }, search: {} },
+      redirected: true,
+      notFound: false,
+      invalid: []
+    })
+
+    // Subset
+    const docsOnly = routes.subset(["Docs"])
+    assert.strictEqual(docsOnly.print(docsOnly.Docs({ params: { slug: "a" } })), "/docs/a")
+    assert.strictEqual(
+      docsOnly.print(docsOnly.Docs({ params: { locale: Option.some("de"), slug: "a" } })),
+      "/de/docs/a"
+    )
+    assert.deepStrictEqual(parse(docsOnly, "/docs/a"), {
+      _tag: "Docs",
+      params: { locale: Option.none(), slug: "a" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(docsOnly, "/de/docs/a"), {
+      _tag: "Docs",
+      params: { locale: Option.some("de"), slug: "a" },
+      search: {}
+    })
+    assert.isUndefined(parse(docsOnly, "/"))
+
+    // Trailing-slash base /docs/
+    routes.setBase("/docs/")
+    assert.strictEqual(routes.print(routes.Home()), "/docs/")
+    assert.strictEqual(routes.print(routes.Home({ params: { locale: Option.some("pl") } })), "/docs/pl")
+    assert.isFalse(Option.getOrThrow(routes.resolve("/docs/")).redirected)
+    assert.isTrue(Option.getOrThrow(routes.resolve("/docs")).redirected)
+    assert.isFalse(Option.getOrThrow(routes.resolve("/docs/pl")).redirected)
+    assert.deepStrictEqual(parse(routes, "/docs/pl"), {
+      _tag: "Home",
+      params: { locale: Option.some("pl") },
+      search: {}
+    })
+
+    // Fragment base #
+    routes.setBase("#")
+    assert.strictEqual(routes.print(routes.Home()), "#/")
+    assert.strictEqual(routes.print(routes.Home({ params: { locale: Option.some("pl") } })), "#/pl")
+    assert.deepStrictEqual(parse(routes, "#"), {
+      _tag: "Home",
+      params: { locale: Option.none() },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "#/pl"), {
+      _tag: "Home",
+      params: { locale: Option.some("pl") },
+      search: {}
+    })
+  })
+
+  it("supports multiple optional segments and required search in both variants", () => {
+    const routes = Route.union({
+      Multi: Route.make("/items/:a?/:b?", {
+        params: {
+          a: Schema.optionalKey(Schema.Number),
+          b: Schema.optionalKey(Schema.String)
+        }
+      }),
+      Search: Route.make("/:locale?/search", {
+        params: { locale: Schema.OptionFromOptionalKey(Schema.Literals(["pl"])) },
+        search: { q: Schema.String }
+      }),
+      NotFound: Route.make("/*")
+    })
+
+    assert.deepStrictEqual(parse(routes, "/items"), { _tag: "Multi", params: {}, search: {} })
+    assert.deepStrictEqual(parse(routes, "/items/42"), { _tag: "Multi", params: { a: 42 }, search: {} })
+    assert.deepStrictEqual(parse(routes, "/items/hello"), {
+      _tag: "Multi",
+      params: { b: "hello" },
+      search: {}
+    })
+    assert.deepStrictEqual(parse(routes, "/items/42/hello"), {
+      _tag: "Multi",
+      params: { a: 42, b: "hello" },
+      search: {}
+    })
+    for (const url of ["/items", "/items/42", "/items/hello", "/items/42/hello"]) {
+      assert.strictEqual(routes.print(Option.getOrThrow(routes.parse(url))), url)
+    }
+
+    // Required search in both omitted and present variants
+    assert.deepStrictEqual(parse(routes, "/search?q=hi"), {
+      _tag: "Search",
+      params: { locale: Option.none() },
+      search: { q: "hi" }
+    })
+    assert.deepStrictEqual(parse(routes, "/pl/search?q=hi"), {
+      _tag: "Search",
+      params: { locale: Option.some("pl") },
+      search: { q: "hi" }
+    })
+    assert.isTrue(Option.getOrThrow(routes.resolve("/search")).notFound)
+    assert.isTrue(Option.getOrThrow(routes.resolve("/pl/search")).notFound)
+  })
+
+  it("validates optional segments on print, parse, template syntax, and union construction", () => {
+    const routes = Route.union({
+      Page: Route.make("/:locale?/page", {
+        params: { locale: Schema.optionalKey(Schema.String) }
+      }),
+      NotFound: Route.make("/*")
+    })
+
+    // Empty, ".", and ".." are rejected when present
+    for (const bad of ["", ".", ".."]) {
+      assert.throws(() => routes.Page.href({ params: { locale: bad } }), /can't print/)
+    }
+    assert.strictEqual(parse(routes, "/%2E/page")?._tag, "NotFound")
+    assert.strictEqual(parse(routes, "/%2E%2E/page")?._tag, "NotFound")
+
+    // Empty optional param name
+    assert.throws(() => (Route.make as any)("/:?", { params: {} }), /param needs a name/)
+    assert.throws(() => (Route.make as any)("/a/:?/b", { params: {} }), /param needs a name/)
+
+    // Non-optional schema at runtime
+    assert.throws(
+      () =>
+        Route.union({
+          Bad: (Route.make as any)("/:locale?", { params: { locale: Schema.String } })
+        }),
+      /optional param :locale\? requires a Schema that decodes when absent/
+    )
+  })
 })

@@ -10,8 +10,11 @@
  *
  * **Matching**
  *
- * - A template has literal segments, `:name` params and an optional trailing
- *   `*`, which captures the rest of the path as the `"*"` param.
+ * - A template has literal segments, `:name` params, optional `:name?` params
+ *   and an optional trailing `*`, which captures the rest of the path as the
+ *   `"*"` param. An optional `:name?` param matches both when the segment is
+ *   present and when it is omitted, and its Schema must decode when its key is
+ *   absent.
  * - A literal segment beats a param and a param beats a rest, whatever the
  *   declaration order. Between equal templates, the first declared wins.
  * - If a path param fails to decode, matching falls through to the next
@@ -94,17 +97,32 @@ import { decodeComponent, decodeSearchComponent, encodeSearchComponent, isSafePa
  */
 export const TypeId = "~effect/ui/Route" as const
 
+type ParamSegments<Path extends string> = Path extends `${string}:${infer Rest}`
+  ? Rest extends `${infer Name}/${infer Tail}` ? Name | ParamSegments<`/${Tail}`>
+  : Rest
+  : never
+
+type ParamName<Segment> = Segment extends `${infer Name}?` ? Name : Segment
+
+type OptionalName<Segment> = Segment extends `${infer Name}?` ? Name : never
+
 /**
- * The names of a template's `:name` params.
+ * The names of a template's `:name` and `:name?` params.
  *
  * @stability experimental
  * @category utility types
  * @since 4.2.0
  */
-export type PathParams<Path extends string> = Path extends `${string}:${infer Rest}`
-  ? Rest extends `${infer Name}/${infer Tail}` ? Name | PathParams<`/${Tail}`>
-  : Rest
-  : never
+export type PathParams<Path extends string> = ParamName<ParamSegments<Path>>
+
+/**
+ * The names of a template's optional `:name?` params.
+ *
+ * @stability experimental
+ * @category utility types
+ * @since 4.2.2
+ */
+export type OptionalPathParams<Path extends string> = OptionalName<ParamSegments<Path>>
 
 /**
  * A route definition: a path template and the Schemas of its params and
@@ -398,7 +416,7 @@ export interface AnyUnion {
 
 type Segment =
   | { readonly _tag: "Static"; readonly value: string }
-  | { readonly _tag: "Param"; readonly name: string }
+  | { readonly _tag: "Param"; readonly name: string; readonly optional: boolean }
   | {
     readonly _tag: "Rest"
   }
@@ -418,10 +436,12 @@ const parseTemplate = (path: string): ReadonlyArray<Segment> => {
       return { _tag: "Rest" }
     }
     if (part.startsWith(":")) {
-      if (part.length === 1) {
+      const optional = part.endsWith("?")
+      const name = optional ? part.slice(1, -1) : part.slice(1)
+      if (name === "") {
         throw new Error(`Route template "${path}": a param needs a name`)
       }
-      return { _tag: "Param", name: part.slice(1) }
+      return { _tag: "Param", name, optional }
     }
     if (!isSafePathSegment(part)) {
       throw new Error(
@@ -442,9 +462,12 @@ type Declared<Fields extends Schema.Struct.Fields> = string extends keyof Fields
  *
  * **Details**
  *
- * Every `:name` in the template must have a Schema in `params`, which is a
- * compile error otherwise. A trailing `*` captures the rest of the path, as
- * the `"*"` param. Params and search decode from URL strings through
+ * Every `:name` and `:name?` in the template must have a Schema in `params`,
+ * which is a compile error otherwise. An optional `:name?` param's Schema must
+ * decode when its key is absent (such as `Schema.optionalKey`,
+ * `Schema.optional`, `Schema.OptionFromOptionalKey`, or
+ * `Schema.withDecodingDefaultKey`). A trailing `*` captures the rest of the
+ * path, as the `"*"` param. Params and search decode from URL strings through
  * `Schema.toCodecStringTree`, so a `Schema.Number` param parses `"42"`. A
  * search field that is neither optional nor defaulted makes the route a 404
  * when it's missing or fails to decode.
@@ -474,6 +497,11 @@ export const make = <
         readonly params:
           & Params
           & { readonly [K in PathParams<Path>]: Schema.Constraint }
+          & {
+            readonly [K in OptionalPathParams<Path>]: {
+              readonly "~encoded.optionality": "optional"
+            }
+          }
         readonly search?: Search | undefined
       }
     ]
@@ -511,7 +539,9 @@ export const make = <
 export const redirect = <const Path extends string>(
   path: Path,
   to: (
-    params: { readonly [K in PathParams<Path>]: string },
+    params:
+      & { readonly [K in Exclude<PathParams<Path>, OptionalPathParams<Path>>]: string }
+      & { readonly [K in OptionalPathParams<Path>]?: string },
     search: Readonly<Record<string, string | ReadonlyArray<string>>>
   ) => { readonly _tag: string }
 ): Redirect => {
@@ -604,6 +634,24 @@ interface Entry {
 
 const rankOf = (segments: ReadonlyArray<Segment>): ReadonlyArray<number> =>
   segments.map((segment) => segment._tag === "Static" ? 0 : segment._tag === "Param" ? 1 : 2)
+
+const variantsOf = (
+  segments: ReadonlyArray<Segment>
+): ReadonlyArray<ReadonlyArray<Segment>> => {
+  let variants: Array<Array<Segment>> = [[]]
+  for (const segment of segments) {
+    if (segment._tag === "Param" && segment.optional) {
+      const next: Array<Array<Segment>> = []
+      for (const variant of variants) {
+        next.push([...variant, segment], variant)
+      }
+      variants = next
+    } else {
+      for (const variant of variants) variant.push(segment)
+    }
+  }
+  return variants
+}
 
 const compareRank = (a: Entry, b: Entry): number => {
   const length = Math.max(a.rank.length, b.rank.length)
@@ -788,6 +836,18 @@ const build = (
       search: fieldsSchema(route.search)
     }
     const segments = parseTemplate(route.path)
+    const omits: Record<string, unknown> = Object.create(null)
+    for (const segment of segments) {
+      if (segment._tag === "Param" && segment.optional) {
+        const field = searchFieldOf(segment.name, route.params[segment.name]!)
+        if (Option.isNone(field.decode({}))) {
+          throw new Error(
+            `Route "${route.path}": optional param :${segment.name}? requires a Schema that decodes when absent`
+          )
+        }
+        omits[segment.name] = field.omit
+      }
+    }
     const paramsCodec = Schema.toCodecStringTree(
       Schema.Struct(paramFields)
     ) as unknown as Schema.Codec<
@@ -807,27 +867,33 @@ const build = (
       decodeSearch: (search, malformed) => decodeSearch(searchFields, search, malformed)
     }
     if (route.path === "/*" && notFound === undefined) notFound = entryRoute
-    entries.push({
-      segments,
-      rank: rankOf(segments),
-      order: order++,
-      route: entryRoute,
-      redirect: undefined
-    })
+    for (const variant of variantsOf(segments)) {
+      entries.push({
+        segments: variant,
+        rank: rankOf(variant),
+        order: order++,
+        route: entryRoute,
+        redirect: undefined
+      })
+    }
     const encodeParams = Schema.encodeUnknownSync(paramsCodec)
     const encodeSearch = Schema.encodeUnknownSync(searchCodec)
     pathPrinters[tag] = (value) => {
-      const params = encodeParams(value.params ?? {}) as Record<string, string>
+      const params = encodeParams(value.params ?? {}) as Record<string, string | undefined>
       const parts: Array<string> = []
       for (const segment of segments) {
         if (segment._tag === "Static") {
           parts.push(segment.value)
         } else if (segment._tag === "Param") {
-          const part = params[segment.name]!
-          if (isDotOrEmpty(part)) {
-            throw new Error(`Route "${route.path}" can't print "${part}" as its :${segment.name} param`)
+          const part = params[segment.name]
+          if (segment.optional && (part === undefined || part === omits[segment.name])) {
+            continue
           }
-          parts.push(encodeURIComponent(part))
+          const present = segment.optional ? part! : params[segment.name]!
+          if (isDotOrEmpty(present)) {
+            throw new Error(`Route "${route.path}" can't print "${present}" as its :${segment.name} param`)
+          }
+          parts.push(encodeURIComponent(present))
         } else {
           for (const part of (params["*"] ?? "").split("/")) {
             if (!isDotOrEmpty(part)) parts.push(encodeURIComponent(part))
@@ -856,13 +922,15 @@ const build = (
   }
   for (const redirect of redirects) {
     const segments = parseTemplate(redirect.path)
-    entries.push({
-      segments,
-      rank: rankOf(segments),
-      order: order++,
-      route: undefined,
-      redirect
-    })
+    for (const variant of variantsOf(segments)) {
+      entries.push({
+        segments: variant,
+        rank: rankOf(variant),
+        order: order++,
+        route: undefined,
+        redirect
+      })
+    }
   }
   entries.sort(compareRank)
 
