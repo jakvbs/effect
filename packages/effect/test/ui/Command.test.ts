@@ -556,5 +556,55 @@ describe("Command", () => {
         }
       )
     })
+
+    it("predicates isolate per issued copy, evaluate holdsAt, and skip stopping or delivering entries", () => {
+      const base = concurrent.make()
+      const scopedA = schedule.withPredicate(base, (m: string) => m === "a")
+      const scopedB = schedule.withPredicate(base, (m: string) => m === "b")
+      assert.strictEqual(schedule.predicateOf(base), undefined)
+      assert.strictEqual(schedule.holdsAt(base, "anything"), true)
+      assert.strictEqual(schedule.holdsAt(scopedA, "a"), true)
+      assert.strictEqual(schedule.holdsAt(scopedA, "b"), false)
+      assert.strictEqual(schedule.holdsAt(scopedB, "b"), true)
+      assert.deepStrictEqual(scopedA, base)
+
+      const cut = Command.interrupt(queueing)
+      assert.strictEqual(schedule.withPredicate(cut, () => false), cut)
+
+      const running: schedule.Entry<string> = {
+        ...entry(concurrent.make(), "running"),
+        value: "running",
+        holds: (m: string) => m === "a"
+      }
+      const stopping: schedule.Entry<string> = {
+        ...entry(concurrent.make(), "stopping"),
+        value: "stopping",
+        holds: (m: string) => m === "a"
+      }
+      const awaitingHeld: schedule.Entry<string> = {
+        ...entry(concurrent.make(), "awaiting"),
+        value: "awaiting-held",
+        holds: (m: string) => m === "a",
+        delivering: false
+      }
+      const delivering: schedule.Entry<string> = {
+        ...entry(concurrent.make(), "awaiting"),
+        value: "delivering",
+        holds: (m: string) => m === "a",
+        delivering: true
+      }
+      const plain: schedule.Entry<string> = {
+        ...entry(concurrent.make(), "running"),
+        value: "plain"
+      }
+      assert.deepStrictEqual(
+        schedule.expired([running, stopping, awaitingHeld, delivering, plain], "a").map((e) => e.value),
+        []
+      )
+      assert.deepStrictEqual(
+        schedule.expired([running, stopping, awaitingHeld, delivering, plain], "b").map((e) => e.value),
+        ["running", "awaiting-held"]
+      )
+    })
   })
 })

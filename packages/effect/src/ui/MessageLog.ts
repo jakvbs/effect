@@ -727,6 +727,8 @@ export interface CommandInterrupted extends InstanceBase {
  *   before it.
  * - `"self"`: its own work was interrupted, and nothing in the tree asked it
  *   to stop.
+ * - `"while"`: a Model change made the predicate passed to `Step.runWhile`
+ *   return `false`.
  *
  * `causedBy` names the fact whose handling stopped it, for every reason but
  * `"self"`.
@@ -741,6 +743,7 @@ export type InterruptReason =
   | "unmount"
   | "layer"
   | "self"
+  | "while"
 
 /**
  * How a `Command.afterRefetch` wait ended.
@@ -1345,7 +1348,7 @@ export const Wire = Schema.Union([
   }),
   Schema.TaggedStruct("CommandInterrupted", {
     ...RunWire,
-    reason: Schema.Literals(["interrupt", "switch", "unmount", "layer", "self"])
+    reason: Schema.Literals(["interrupt", "switch", "unmount", "layer", "self", "while"])
   }),
   Schema.TaggedStruct("CommandDropped", {
     ...InstanceWire,

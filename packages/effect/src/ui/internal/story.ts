@@ -1471,7 +1471,8 @@ const toEntries = <Msg>(
     key: entry.command.groupKey,
     mode: entry.command.mode,
     status: entry.status,
-    value: entry
+    value: entry,
+    holds: schedule.predicateOf(entry.command)
   }))
 
 /**
@@ -1490,7 +1491,35 @@ export const apply = <Props, Model, Msg, Events>(
     model: next.model,
     viewTransition: mergeTypes(story.viewTransition, next.viewTransition)
   })
+  if (next.model !== story.model && out.pending.length > 0) {
+    const cut = schedule.expired(toEntries(out.pending), out.model)
+    if (cut.length > 0) {
+      const gone = new Set(cut.map((entry) => entry.value))
+      out = update(out, {
+        pending: out.pending.filter((entry) => !gone.has(entry)),
+        interrupted: [
+          ...out.interrupted,
+          ...cut.map((entry) => entry.value.command)
+        ]
+      })
+      for (const entry of cut) {
+        if (entry.value.status === "running") {
+          out = startNext(out, entry.value)
+        } else if (
+          entry.value.status === "awaiting" && entry.value.command.mode === "queue"
+        ) {
+          out = release(out, entry.value)
+        }
+      }
+    }
+  }
   for (const command of next.commands) {
+    if (command._tag !== "Interrupt" && !schedule.holdsAt(command, out.model)) {
+      out = update(out, {
+        interrupted: [...out.interrupted, command]
+      })
+      continue
+    }
     const decision = schedule.schedule(toEntries(out.pending), command)
     if (decision.interrupt.length > 0) {
       const gone = new Set(decision.interrupt.map((entry) => entry.value))

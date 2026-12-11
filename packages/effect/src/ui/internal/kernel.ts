@@ -269,6 +269,7 @@ export interface Runs {
   readonly pending: () => ReadonlyArray<
     { readonly name: string; readonly status: string }
   >
+  readonly check: (model: unknown) => void
 }
 
 /**
@@ -845,6 +846,8 @@ const deliver = (
   if (next.model !== inst.model) {
     inst.model = next.model
     markDirty(inst)
+    inst.runs?.check(inst.model)
+    if (inst.closed) return false
   }
   if (next.viewTransition !== undefined) {
     inst.tree.transitions?.request(next.viewTransition)

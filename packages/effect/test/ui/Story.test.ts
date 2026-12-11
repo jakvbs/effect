@@ -1861,4 +1861,182 @@ Story.start(FilterList, {})
       })
     })
   })
+
+  describe("Step.runWhile", () => {
+    it.effect("cuts an in-flight run when a model change leaves the predicate in Story and Scene", () =>
+      Effect.gen(function*() {
+        const Model = UiSchema.TaggedEnum({
+          Idle: {},
+          Previewing: { query: Schema.String },
+          Ready: { count: Schema.Number }
+        })
+        const Message = UiSchema.TaggedEnum({
+          Start: { query: Schema.String },
+          Got: { count: Schema.Number },
+          Cancel: {}
+        })
+        const Preview = Command.make(
+          "Preview",
+          { args: { query: Schema.String }, mode: "switch" },
+          ({ query }) => Effect.succeed(Message.Got({ count: query.length }))
+        )
+        const Comp = Component.define({
+          name: "Previewer",
+          model: Model,
+          message: Message
+        }).make({
+          init: () => Model.Idle(),
+          update: {
+            Start: ($, { query }) =>
+              $.set(Model.Previewing({ query })).runWhile(
+                (m) => m._tag === "Previewing",
+                Preview.make({ query })
+              ),
+            Got: ($, { count }) => $.set(Model.Ready({ count })),
+            Cancel: ($) => $.set(Model.Idle())
+          },
+          view: (h, model) =>
+            h.el(
+              "div",
+              h.el("button").on("click", Message.Start({ query: "abc" })).children("start"),
+              h.el("button").on("click", Message.Cancel()).children("cancel"),
+              h.el("span", model._tag)
+            )
+        })
+
+        const story = yield* Story.make(Comp, {})
+        story.send(Message.Start({ query: "a" }))
+          .send(Message.Start({ query: "ab" }))
+        assert.deepStrictEqual(
+          story.interrupted.map((command) => command.args),
+          [{ query: "a" }]
+        )
+        story.expectExact(Preview.make({ query: "ab" }))
+          .send(Message.Cancel())
+          .expectNone()
+        assert.deepStrictEqual(
+          story.interrupted.map((command) => command.args),
+          [{ query: "a" }, { query: "ab" }]
+        )
+
+        // When the run's own reply exits the phase, it is not added to interrupted.
+        story.send(Message.Start({ query: "xyz" }))
+          .resolve(Preview, Message.Got({ count: 3 }))
+          .expectNone()
+        assert.deepStrictEqual(story.model, Model.Ready({ count: 3 }))
+        assert.strictEqual(story.interrupted.length, 2)
+
+        const scene = yield* Scene.make(Comp, {})
+        scene.click("start")
+          .expectHas(Preview)
+          .click("cancel")
+          .expectNone()
+        assert.strictEqual(scene.interrupted.length, 1)
+      }))
+
+    it.effect("drops awaiting afterRefetch replies without dispatching them and unblocks queued runs", () =>
+      Effect.gen(function*() {
+        class Items extends Query.Service<Items>()("story/RunWhileItems", {
+          args: {},
+          success: Schema.Number,
+          staleTime: "30 seconds"
+        }) {}
+        const Model = UiSchema.TaggedEnum({
+          Idle: {},
+          Saving: {},
+          Saved: { tag: Schema.String }
+        })
+        const Message = UiSchema.TaggedEnum({
+          Start: {},
+          QueueSecond: {},
+          Saved: { tag: Schema.String },
+          Cancel: {}
+        })
+        class Save extends Command.Service<Save>()("story/RunWhileSave", {
+          args: { tag: Schema.String },
+          success: Message,
+          mode: "queue",
+          invalidates: () => [Items]
+        }) {}
+        const Comp = Component.define({
+          name: "Editor",
+          model: Model,
+          message: Message,
+          queries: { items: { query: Items, args: () => ({}) } }
+        }).make({
+          init: () => Model.Idle(),
+          update: {
+            Start: ($) =>
+              $.set(Model.Saving()).runWhile(
+                (m) => m._tag === "Saving",
+                Save.make({ tag: "first" }).pipe(Command.afterRefetch("5 seconds"))
+              ),
+            QueueSecond: ($) => $.run(Save.make({ tag: "second" })),
+            Saved: ($, { tag }) => $.set(Model.Saved({ tag })),
+            Cancel: ($) => $.set(Model.Idle())
+          },
+          view: (h, model) => h.el("span", model._tag)
+        })
+
+        const story = yield* Story.make(Comp, {})
+        story.loaded("items", 1)
+          .send(Message.Start())
+          .resolve(Save, Message.Saved({ tag: "first" }))
+          .send(Message.QueueSecond())
+          .resolve(Save, Message.Saved({ tag: "second" }))
+        assert.strictEqual(story.model._tag, "Saving")
+        assert.strictEqual(story.pending.length, 2)
+
+        story.send(Message.Cancel())
+          .expectNone()
+        assert.deepStrictEqual(story.model, Model.Saved({ tag: "second" }))
+        assert.deepStrictEqual(
+          story.interrupted.map((command) => command.args),
+          [{ tag: "first" }]
+        )
+      }))
+
+    it.effect("skips starting and registers no optimistic patches when holds is false at start", () =>
+      Effect.gen(function*() {
+        class Count extends Query.Service<Count>()("story/RunWhileCount", {
+          args: {},
+          success: Schema.Number,
+          staleTime: "30 seconds"
+        }) {}
+        const Model = Schema.Struct({ active: Schema.Boolean })
+        const Message = UiSchema.TaggedEnum({ CombinedCancel: {}, Done: {} })
+        class PatchCount extends Command.Service<PatchCount>()("story/RunWhilePatchCount", {
+          args: {},
+          success: Message,
+          optimistic: () => [Count.patch({}, (n) => n + 100)]
+        }) {}
+        const Comp = Component.define({
+          name: "AlreadyFalse",
+          model: Model,
+          message: Message,
+          queries: { count: { query: Count, args: () => ({}) } }
+        }).make({
+          init: ($) => $.set({ active: false }).runWhile((m) => m.active, PatchCount.make()),
+          update: {
+            CombinedCancel: ($) =>
+              $.combine(
+                (s) => s.set({ active: true }).runWhile((m) => m.active, PatchCount.make()),
+                (s) => s.set({ active: false })
+              ),
+            Done: ($) => $.model
+          },
+          view: (h) => h.el("span")
+        })
+
+        const story = yield* Story.make(Comp, {})
+        story.expectNone()
+        assert.strictEqual(story.interrupted.length, 1)
+        // Because no optimistic patch was registered, loading an unpatched query value succeeds cleanly.
+        story.loaded("count", 1)
+          .send(Message.CombinedCancel())
+          .expectNone()
+          .loaded("count", 2)
+        assert.strictEqual(story.interrupted.length, 2)
+      }))
+  })
 })

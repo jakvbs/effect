@@ -117,6 +117,39 @@ class Runs implements Kernel.Runs {
       status: run.status
     }))
   }
+  check(model: unknown): void {
+    const inst = this.inst
+    if (inst.closed || this.list.length === 0) return
+    const cut: Array<Run> = []
+    for (const run of this.list) {
+      try {
+        if (schedule.shouldInterrupt(entryOf(run), model)) cut.push(run)
+      } catch (error) {
+        Kernel.fail(
+          inst,
+          "update",
+          Cause.die(error),
+          undefined,
+          undefined,
+          run.command.name,
+          run.issued
+        )
+        return
+      }
+    }
+    if (cut.length === 0) return
+    const unblocked: Array<Run> = []
+    for (const run of cut) {
+      if (run.status === "awaiting" && run.command.mode === "queue") {
+        unblocked.push(run)
+      }
+      this.stop(run, "while")
+    }
+    for (const run of unblocked) {
+      if (inst.closed) return
+      this.release(run)
+    }
+  }
   remove(run: Run): void {
     run.done = true
     early.get(this.inst.tree)?.delete(run)
@@ -140,6 +173,19 @@ class Runs implements Kernel.Runs {
     if (run.done) return
     const inst = this.inst
     if (run.held !== undefined) {
+      if (reason === "while") {
+        if (run.waiting) {
+          run.waiting = false
+          const cancel = run.cancelWait
+          run.cancelWait = undefined
+          cancel?.()
+        }
+        run.held = undefined
+        this.remove(run)
+        interrupted(inst, run, "while")
+        redraw(inst)
+        return
+      }
       const closed = inst.closed || inst.tree.closed
       endWait(
         run,
@@ -528,7 +574,9 @@ const entryOf = (run: Run): schedule.Entry<Run> => ({
   key: run.command.groupKey,
   mode: run.command.mode,
   status: run.status,
-  value: run
+  value: run,
+  holds: schedule.predicateOf(run.command),
+  delivering: run.status === "awaiting" && run.held === undefined
 })
 
 const entriesOf = (runs: Runs) => runs.list.map(entryOf)
@@ -570,12 +618,32 @@ export const issue = (
     if (command._tag === "Interrupt") return
     return server.drop(inst, command.name, issued, command.skipOnServer)
   }
-  const runs = (inst.runs ??= new Runs(inst, cleanupFailed)) as Runs
-  const decision = schedule.schedule(entriesOf(runs), command)
   if (command._tag === "Interrupt") {
+    const runs = inst.runs as Runs | undefined
+    if (runs === undefined) return
+    const decision = schedule.schedule(entriesOf(runs), command)
     for (const entry of decision.interrupt) runs.stop(entry.value, "interrupt")
     return
   }
+  let alive: boolean
+  try {
+    alive = schedule.holdsAt(command, inst.model)
+  } catch (error) {
+    return failBegin(inst, command, error)
+  }
+  if (!alive) {
+    inst.tree.log?.(inst, {
+      _tag: "CommandInterrupted",
+      name: command.name,
+      issued,
+      spanId: undefined,
+      traceId: undefined,
+      reason: "while"
+    })
+    return
+  }
+  const runs = (inst.runs ??= new Runs(inst, cleanupFailed)) as Runs
+  const decision = schedule.schedule(entriesOf(runs), command)
   let handle: Query.RunHandle | undefined
   if (command.service !== undefined && queryCore.loaded !== undefined) {
     try {

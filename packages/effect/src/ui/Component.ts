@@ -83,6 +83,7 @@ import * as internalLazy from "./internal/lazy.ts"
 import * as internalNoop from "./internal/noop.ts"
 import { failed, layer as owned } from "./internal/partsRun.ts"
 import * as queryCore from "./internal/queryCore.ts"
+import * as schedule from "./internal/schedule.ts"
 import * as sharedReads from "./internal/shared.ts"
 import * as sharedRun from "./internal/sharedRun.ts"
 import * as subscriptionCore from "./internal/subscriptions.ts"
@@ -823,6 +824,26 @@ export interface InitStep<
     Events,
     RawStepRequirements<Self> | Command.Requirements<C[number]>
   >
+  /**
+   * Runs Commands owned by this instance while `holds(model)` returns `true`,
+   * as `Step.runWhile` does.
+   *
+   * @stability experimental
+   * @since 4.2.2
+   */
+  runWhile<
+    Self extends InitStep<Model, Msg, Events, unknown>,
+    const C extends ReadonlyArray<Command.Command<Msg | Noop, unknown>>
+  >(
+    this: Self,
+    holds: (model: Model) => boolean,
+    ...commands: C
+  ): InitStep<
+    Model,
+    Msg,
+    Events,
+    RawStepRequirements<Self> | Command.Requirements<C[number]>
+  >
   /** Reports to the parent. */
   emit(...emitted: ReadonlyArray<Events>): InitStep<Model, Msg, Events, R>
 }
@@ -878,6 +899,79 @@ export interface Step<
     const C extends ReadonlyArray<Command.Command<Msg | Noop, unknown>>
   >(
     this: Self,
+    ...commands: C
+  ): Step<
+    Model,
+    Msg,
+    Events,
+    RawStepRequirements<Self> | Command.Requirements<C[number]>,
+    L
+  >
+  /**
+   * Runs Commands owned by this instance while `holds(model)` returns `true`.
+   *
+   * **Details**
+   *
+   * Each run lives as long as `holds(model)` returns `true` after every
+   * subsequent Model change. If `holds(model)` is already `false` for the
+   * step's final Model (for example after `$.combine`), the run does not start
+   * and registers no `optimistic` patches. When a later Model change makes
+   * `holds(model)` return `false`, the runtime interrupts the run with reason
+   * `"while"` and drops any held reply (`Command.afterRefetch` or `queue`), so
+   * stale replies never land in the new phase.
+   *
+   * **Example** (Cancelling a preview when leaving the preview phase)
+   *
+   * ```ts import.meta.vitest
+   * import { Command, Component, UiSchema } from "effect/ui"
+   * import { Effect, Schema } from "effect"
+   *
+   * const Model = UiSchema.TaggedEnum({
+   *   Idle: {},
+   *   Previewing: { query: Schema.String },
+   *   Ready: { count: Schema.Number }
+   * })
+   * const Message = UiSchema.TaggedEnum({
+   *   StartedPreview: { query: Schema.String },
+   *   Previewed: { count: Schema.Number },
+   *   Cancelled: {}
+   * })
+   *
+   * const Preview = Command.make(
+   *   "Preview",
+   *   { args: { query: Schema.String }, mode: "switch" },
+   *   ({ query }) => Effect.succeed(Message.Previewed({ count: query.length }))
+   * )
+   *
+   * const Search = Component.define({
+   *   name: "Search",
+   *   model: Model,
+   *   message: Message
+   * }).make({
+   *   init: () => Model.Idle(),
+   *   update: {
+   *     StartedPreview: ($, { query }) =>
+   *       $.set(Model.Previewing({ query })).runWhile(
+   *         (m) => m._tag === "Previewing",
+   *         Preview.make({ query })
+   *       ),
+   *     Previewed: ($, { count }) => $.set(Model.Ready({ count })),
+   *     Cancelled: ($) => $.set(Model.Idle())
+   *   },
+   *   view: (h, model) => h.el("span", model._tag)
+   * })
+   * void Search
+   * ```
+   *
+   * @stability experimental
+   * @since 4.2.2
+   */
+  runWhile<
+    Self extends InitStep<Model, Msg, Events, unknown>,
+    const C extends ReadonlyArray<Command.Command<Msg | Noop, unknown>>
+  >(
+    this: Self,
+    holds: (model: Model) => boolean,
     ...commands: C
   ): Step<
     Model,
@@ -1146,6 +1240,18 @@ const StepProto = {
     ...commands: ReadonlyArray<Command.Command<any, any>>
   ) {
     return stepWith(this, { commands: [...this.commands, ...commands] })
+  },
+  runWhile(
+    this: Step<any, any, any, any>,
+    holds: (model: unknown) => boolean,
+    ...commands: ReadonlyArray<Command.Command<any, any>>
+  ) {
+    return stepWith(this, {
+      commands: [
+        ...this.commands,
+        ...commands.map((command) => schedule.withPredicate(command, holds))
+      ]
+    })
   },
   emit(this: Step<any, any, any, any>, ...emitted: ReadonlyArray<unknown>) {
     return stepWith(this, { emitted: [...this.emitted, ...emitted] })
