@@ -715,4 +715,27 @@ describe("Component", () => {
       Html.component(CounterLogic, { model: Open })
     })
   })
+
+  describe("describe", () => {
+    it("accepts mountable and headless components and returns Description", () => {
+      const Headless = Component.define({
+        name: "Headless",
+        model: Schema.Boolean,
+        message: Schema.Never,
+        shares: ({ model }) => model
+      }).make({
+        init: () => true,
+        update: ($) => $.model
+      })
+
+      expect(Component.describe(Counter)).type.toBe<Component.Description>()
+      expect(Component.describe(Headless)).type.toBe<Component.Description>()
+      expect(Component.describe(TodoItem).queries).type.toBe<ReadonlyArray<Component.Description.Query>>()
+      expect(Component.describe(TodoItem).reads).type.toBe<ReadonlyArray<Component.Description.Read>>()
+      expect(Component.describe(TodoItem).shares).type.toBe<Component.Description.Shares | undefined>()
+      expect(Component.describe(TodoItem).layer).type.toBe<Component.Description.Layer | undefined>()
+      expect(Component.describe(TodoItem).hosts).type.toBe<ReadonlyArray<Component.Description>>()
+      expect(Component.describe).type.not.toBeCallableWith(Component.lazy("Lazy", async () => Counter))
+    })
+  })
 })
