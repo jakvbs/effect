@@ -6241,3 +6241,162 @@ export const childMany: <C extends Bindable, Msg = never, Tags extends HandlerTa
   component: C,
   options: ChildManyOptions<Bind<C>["p"], Bind<C>["e"], Msg, Tags>
 ) => BoundManyOf<C, Msg> = (component: unknown, options: object) => boundRun.childMany(component, options) as any
+
+const QueryTypeId: Query.TypeId = "~effect/ui/Query"
+
+const queryNameOf = (query: Query.Query.Any): string =>
+  (query as unknown as { readonly [QueryTypeId]: { readonly name: string } })[QueryTypeId].name
+
+/**
+ * Static metadata describing a component's schemas, queries, shared state,
+ * slots, hosted providers and provided layer configuration.
+ *
+ * @stability experimental
+ * @category models
+ * @since 4.2.2
+ */
+export interface Description {
+  readonly name: string
+  readonly definition: Definition.Any
+  readonly headless: boolean
+  readonly vocabulary: string | undefined
+  readonly props: Schema.Codec<any, any>
+  readonly model: Schema.Codec<any, any>
+  readonly message: Schema.Codec<any, any>
+  readonly events: Schema.Codec<any, any>
+  readonly queries: ReadonlyArray<Description.Query>
+  readonly reads: ReadonlyArray<Description.Read>
+  readonly shares: Description.Shares | undefined
+  readonly slots: ReadonlyArray<string>
+  readonly hosts: ReadonlyArray<Description>
+  readonly layer: Description.Layer | undefined
+}
+
+/**
+ * Helper types for `Component.Description`.
+ *
+ * @stability experimental
+ * @since 4.2.2
+ */
+export declare namespace Description {
+  /**
+   * Metadata for one query entry declared on a component.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export interface Query {
+    readonly name: string
+    readonly query: Query.Query.Any
+    readonly queryName: string
+    readonly kind: "one" | "many" | "infinite"
+  }
+
+  /**
+   * Metadata for one shared-state read declared on a component.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export interface Read {
+    readonly name: string
+    readonly provider: string
+    readonly optional: boolean
+  }
+
+  /**
+   * Metadata for the shared state a headless provider shares.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export interface Shares {
+    readonly key: string
+    readonly schema: Schema.Codec<any, any> | undefined
+    readonly receives: Schema.Codec<any, any>
+    readonly collects: Schema.Codec<any, any> | undefined
+  }
+
+  /**
+   * Metadata for the Layer configuration attached to a component by `Component.provide`.
+   *
+   * @category models
+   * @since 4.2.2
+   */
+  export interface Layer {
+    readonly shared: boolean
+    readonly keyed: number
+    readonly server: boolean
+  }
+}
+
+/**
+ * Returns static metadata describing a component without mounting it.
+ *
+ * @stability experimental
+ * @category inspection
+ * @since 4.2.2
+ */
+export const describe = (component: Mountable.Any | Headless.Any): Description => {
+  const definition = component.definition
+  const bound = component["~queries"] as
+    | {
+      readonly entries: ReadonlyArray<{
+        readonly name: string
+        readonly query: Query.Query.Any
+        readonly keyed: boolean
+        readonly list: boolean
+      }>
+    }
+    | undefined
+  const queries: ReadonlyArray<Description.Query> = bound === undefined
+    ? []
+    : bound.entries.map((entry): Description.Query => ({
+      name: entry.name,
+      query: entry.query,
+      queryName: queryNameOf(entry.query),
+      kind: entry.keyed ? "many" : entry.list ? "infinite" : "one"
+    }))
+  const reads: ReadonlyArray<Description.Read> = sharedReads.readsOf(definition, component as Any).map(
+    (read): Description.Read => ({
+      name: read.name,
+      provider: read.key.name,
+      optional: read.optional
+    })
+  )
+  const shares: Description.Shares | undefined = definition.shares === undefined
+    ? undefined
+    : {
+      key: sharedReads.keyOf(definition).name,
+      schema: definition.sharesSchema,
+      receives: definition.receives,
+      collects: definition.collects?.schema
+    }
+  const hosts: ReadonlyArray<Description> = ((component as Partial<Kernel.Runnable>).hosts ?? []).map(
+    ([provider]) => describe(provider as unknown as Headless.Any)
+  )
+  const mountable = component as Mountable.Any
+  const layer: Description.Layer | undefined = mountable.layer === undefined
+    ? undefined
+    : {
+      shared: mountable.sharedLayer !== undefined,
+      keyed: mountable.layerKeys?.length ?? 0,
+      server: mountable.layerOnServer
+    }
+  return {
+    name: definition.name,
+    definition,
+    headless: isHeadless(component),
+    vocabulary: component.elements?.name,
+    props: component.props,
+    model: component.model,
+    message: component.message,
+    events: component.events,
+    queries,
+    reads,
+    shares,
+    slots: [...definition.slots],
+    hosts,
+    layer
+  }
+}
