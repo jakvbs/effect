@@ -28,6 +28,46 @@ const fetchText = (
   )
 
 describe("HttpRouter", () => {
+  it.effect("snapshots route patterns in registration order across prefixes", () =>
+    Effect.gen(function*() {
+      const router = yield* HttpRouter.make
+      const api = router.prefixed("/api/").prefixed("/v1")
+      yield* router.add("GET", "/status", HttpServerResponse.empty())
+      const before = yield* api.routes
+      yield* api.add("POST", "/users/:id", echoUrl, { redactedParams: ["id"] })
+      yield* api.addAll([
+        HttpRouter.prefixRoute(HttpRouter.route("GET", "/", echoUrl), "/users"),
+        HttpRouter.route("*", "*", echoUrl)
+      ])
+
+      assert.deepStrictEqual(before, [{ method: "GET", path: "/status" }])
+      assert.deepStrictEqual(yield* router.routes, [
+        { method: "GET", path: "/status" },
+        { method: "POST", path: "/api/v1/users/:id" },
+        { method: "GET", path: "/api/v1/users" },
+        { method: "*", path: "/api/v1/*" }
+      ])
+    }))
+
+  it.effect("only reports successful registrations and keeps them dispatchable after a conflict", () =>
+    Effect.gen(function*() {
+      const router = yield* HttpRouter.make
+      const routes = [
+        HttpRouter.route("GET", "/items/:id?", HttpServerResponse.text("first")),
+        HttpRouter.route("GET", "/items", HttpServerResponse.empty()),
+        HttpRouter.route("GET", "/other", HttpServerResponse.empty())
+      ]
+      const result = yield* Effect.exit(router.addAll(routes))
+      assert.isTrue(Exit.isFailure(result))
+      assert.deepStrictEqual(yield* router.routes, [{ method: "GET", path: "/items/:id?" }])
+
+      const request = HttpServerRequest.fromWeb(new Request("http://localhost/items", { method: "HEAD" }))
+      const response = yield* router.asHttpEffect().pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request)
+      )
+      assert.strictEqual(response.status, 200)
+    }))
+
   for (const first of ["static", "wildcard"] as const) {
     it.effect(`dispatches static and wildcard routes with ${first} registered first`, () =>
       Effect.gen(function*() {

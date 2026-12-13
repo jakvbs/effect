@@ -339,6 +339,27 @@ it.layer(TestServices)("HttpApiBuilder slot ParseOptions", (it) => {
 })
 
 it.layer(TestServices)("HttpApiBuilder.handler", (it) => {
+  it.effect("registers the prefixed API and OpenAPI routes on the supplied router", () =>
+    Effect.gen(function*() {
+      const Api = HttpApi.make("Api").add(
+        HttpApiGroup.make("users").add(
+          HttpApiEndpoint.get("get", "/users/:id", { params: { id: Schema.String } })
+        ).prefix("/v1")
+      )
+      const GroupLayer = HttpApiBuilder.group(Api, "users", (handlers) => handlers.handle("get", () => Effect.void))
+      const router = yield* HttpRouter.make
+      yield* HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
+        Layer.provide(GroupLayer),
+        Layer.build,
+        Effect.provideService(HttpRouter.HttpRouter, router.prefixed("/api"))
+      )
+
+      assert.deepStrictEqual(yield* router.routes, [
+        { method: "GET", path: "/api/v1/users/:id" },
+        { method: "GET", path: "/api/openapi.json" }
+      ])
+    }))
+
   it.effect("round trips a path parameter followed by a literal action suffix", () =>
     Effect.gen(function*() {
       const Api = HttpApi.make("Api").add(
