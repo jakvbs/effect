@@ -54,6 +54,15 @@ const TypeId = "~effect/http/HttpRouter"
 export interface HttpRouter {
   readonly [TypeId]: typeof TypeId
 
+  /**
+   * Returns a snapshot of successfully registered methods and path patterns in
+   * registration order. Prefixed routers share the same list with all prefixes
+   * applied. Wildcards and optional parameters each remain a single pattern.
+   *
+   * @since 4.3.0
+   */
+  readonly routes: Effect.Effect<ReadonlyArray<Pick<Route, "method" | "path">>>
+
   readonly prefixed: (prefix: string) => HttpRouter
 
   readonly add: <E = never, R = never>(
@@ -138,6 +147,7 @@ export const make = Effect.gen(function*() {
     readonly redactedPath: RedactedPath.Template | undefined
   }>(config)
   const middleware = new Set<middleware.Fn>()
+  const registered: Array<Pick<Route, "method" | "path">> = []
 
   const addAll = <const Routes extends ReadonlyArray<Route<any, any>>>(
     routes: Routes
@@ -178,12 +188,14 @@ export const make = Effect.gen(function*() {
         if (route.path.endsWith("/*")) {
           onFallback(router, route.method, (route.path.slice(0, -2) || "/") as PathInput, handler)
         }
+        registered.push(Object.freeze({ method: route.method, path: route.path }))
       }
       return Effect.void
     })
 
   return HttpRouter.of({
     [TypeId]: TypeId,
+    routes: Effect.sync(() => registered.slice()),
     prefixed(this: HttpRouter, prefix: string) {
       prefix = removeTrailingSlash(prefix as PathInput)
       return HttpRouter.of({
