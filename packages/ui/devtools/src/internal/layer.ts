@@ -13,7 +13,7 @@ import type * as Inspector from "../Inspector.ts"
 import * as Control from "./control.ts"
 import * as History from "./history.ts"
 import * as InspectorInternal from "./inspector.ts"
-import { type Feed, mountOverlay, Pages, type Position } from "./overlay.ts"
+import { type Feed, mountOverlay, Pages, type PickedElement, type Position } from "./overlay.ts"
 import { fieldNames, isFailure, tagOf } from "./read.ts"
 import * as Remote from "./remote.ts"
 import * as Rules from "./rules.ts"
@@ -84,6 +84,88 @@ const rectOf = (node: Node): DOMRect | undefined => {
   const range = node.ownerDocument?.createRange()
   range?.selectNode(node)
   return range?.getBoundingClientRect?.()
+}
+
+const MAX_PREVIEW_TEXT = 80
+const MAX_HOVER_TEXT = 28
+const MAX_CLASSES = 3
+const MAX_DOM_ANCESTORS = 4
+const KEY_ATTRS = [
+  "aria-label",
+  "role",
+  "name",
+  "data-testid",
+  "data-slot",
+  "data-kind",
+  "data-state",
+  "type",
+  "href"
+] as const
+
+const elementOf = (target: EventTarget | null): Element | undefined => {
+  if (target instanceof Element) return target
+  if (target instanceof Node && target.parentElement !== null) {
+    return target.parentElement
+  }
+  return undefined
+}
+
+const selectorOf = (element: Element): string => {
+  let out = element.localName
+  const id = element.id.trim()
+  if (id.length > 0) out += `#${id}`
+  const classes = Array.from(element.classList)
+    .map((cls) => cls.trim())
+    .filter((cls) => cls.length > 0)
+    .slice(0, MAX_CLASSES)
+  for (const cls of classes) out += `.${cls}`
+  for (const attr of KEY_ATTRS) {
+    const val = element.getAttribute(attr)?.trim()
+    if (val === undefined || val.length === 0) continue
+    const clipped = val.length > 40 ? `${val.slice(0, 39)}…` : val
+    out += `[${attr}=${JSON.stringify(clipped)}]`
+    break
+  }
+  return out
+}
+
+const domPathOf = (
+  root: BrowserHost.Controllable,
+  instance: number,
+  element: Element
+): string => {
+  const parts: Array<string> = []
+  let cur: Element | null = element
+  while (cur !== null && parts.length < MAX_DOM_ANCESTORS) {
+    const owner = BrowserHost.instanceAt(root, cur)
+    if (owner === undefined || owner.instance !== instance) break
+    parts.push(selectorOf(cur))
+    cur = cur.parentElement
+  }
+  return parts.reverse().join(" > ")
+}
+
+const previewTextOf = (element: Element): string | undefined => {
+  const tag = element.localName
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return undefined
+  }
+  const raw = (element.textContent ?? "").replace(/\s+/g, " ").trim()
+  if (raw.length === 0) return undefined
+  return raw.length > MAX_PREVIEW_TEXT
+    ? `${raw.slice(0, MAX_PREVIEW_TEXT - 1)}…`
+    : raw
+}
+
+const hoverLabelOf = (path: string, target: EventTarget | null): string => {
+  const el = elementOf(target)
+  if (el === undefined) return path
+  const sel = selectorOf(el)
+  const text = previewTextOf(el)
+  const shortText = text === undefined
+    ? ""
+    : ` ${JSON.stringify(text.length > MAX_HOVER_TEXT ? `${text.slice(0, MAX_HOVER_TEXT - 1)}…` : text)}`
+  return `${path} · ${sel}${shortText}`
 }
 
 // One box over the page, in the top layer when it can be, so it shows above modal dialogs.
@@ -327,7 +409,7 @@ const makeInternal = (options: Options, auto: boolean): Layer.Layer<never> =>
             return entry !== undefined && isStopped(entry)
           },
           mounted: (session) => roots.has(session),
-          pick: Stream.callback<Control.Picked | undefined>((queue) =>
+          pick: Stream.callback<PickedElement | undefined>((queue) =>
             Effect.acquireRelease(
               Effect.sync(() => {
                 const controller = new AbortController()
@@ -342,7 +424,12 @@ const makeInternal = (options: Options, auto: boolean): Layer.Layer<never> =>
                 const outline = (target: EventTarget | null) => {
                   if (target !== over) owner = owning(over = target)
                   if (owner === undefined) highlight.clear()
-                  else highlight.show([target as Node], owner.found.path)
+                  else {
+                    highlight.show(
+                      [target as Node],
+                      hoverLabelOf(owner.found.path, target)
+                    )
+                  }
                 }
                 view?.addEventListener("pointermove", (event) => {
                   x = event.clientX
@@ -366,11 +453,23 @@ const makeInternal = (options: Options, auto: boolean): Layer.Layer<never> =>
                   stop(event)
                   const owner = owning(event.target)
                   if (owner === undefined) return
-                  const picked = {
+                  const el = elementOf(event.target)
+                  const basePicked: Control.Picked = {
                     session: owner.root.session,
-                    ...Remote.matchOf(event.target as Element, owner.found)
+                    ...Remote.matchOf((el ?? event.target) as Element, owner.found)
                   }
-                  picks.set(picked.session, picked)
+                  const text = el === undefined ? undefined : previewTextOf(el)
+                  const picked: PickedElement = {
+                    ...basePicked,
+                    ...(el === undefined
+                      ? {}
+                      : {
+                        selector: selectorOf(el),
+                        domPath: domPathOf(owner.root, owner.found.instance, el)
+                      }),
+                    ...(text === undefined ? {} : { text })
+                  }
+                  picks.set(basePicked.session, basePicked)
                   PubSub.publishUnsafe(states, undefined)
                   Queue.offerUnsafe(queue, picked)
                 }, options)

@@ -31,6 +31,15 @@ export const Position = Schema.Literals([
 
 export type Position = typeof Position.Type
 
+export const PickedElement = Schema.Struct({
+  ...Picked.fields,
+  selector: Schema.optionalKey(Schema.String),
+  domPath: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String)
+})
+
+export type PickedElement = typeof PickedElement.Type
+
 export interface Feed {
   readonly inspector: Inspector.Inspector
   readonly origin: (session: string) => number | undefined
@@ -50,7 +59,7 @@ export interface Feed {
   /** Whether a stopped rule hides an entry buffered before it. */
   readonly stopped?: ((session: string, seq: number) => boolean) | undefined
   /** While pulled, the page's input picks an element: the pick, or `undefined` for Escape. */
-  readonly pick?: Stream.Stream<Picked | undefined> | undefined
+  readonly pick?: Stream.Stream<PickedElement | undefined> | undefined
   /** Whether the session's root is still mounted on the page. */
   readonly mounted?: ((session: string) => boolean) | undefined
 }
@@ -115,7 +124,7 @@ const OverlayModel = Schema.Struct({
   picking: Schema.Boolean,
   // The session of the last pick, shown when nothing is paused.
   session: Schema.NullOr(Schema.String),
-  picked: Schema.NullOr(Picked),
+  picked: Schema.NullOr(PickedElement),
   copiedRef: Schema.Boolean
 })
 
@@ -159,7 +168,7 @@ const OverlayMessage = UiSchema.TaggedEnum({
   ClosedCornerPicker: {},
   ChosePosition: { position: Position },
   ClickedPick: {},
-  Picked: Picked.fields,
+  Picked: PickedElement.fields,
   CancelledPick: {},
   HoveredInstance: { instance: Schema.NullOr(Schema.Number) }
 })
@@ -595,15 +604,26 @@ const formatElementRef = (
     readonly path: string
     readonly instance: number
   },
-  tag: string | undefined,
+  picked: PickedElement | undefined,
   currentModel: Schema.Json | undefined
 ): string => {
-  const head = tag === undefined
+  const tagOrSelector = picked === undefined
+    ? undefined
+    : (picked.selector ?? picked.tag)
+  const head = tagOrSelector === undefined
     ? `${target.component} (${target.path}, instance #${target.instance})`
-    : `<${tag}> in ${target.component} (${target.path}, instance #${target.instance})`
-  return currentModel === undefined
-    ? head
-    : `${head}\nModel:\n${JSON.stringify(currentModel, null, 2)}`
+    : `<${tagOrSelector}> in ${target.component} (${target.path}, instance #${target.instance})`
+  const lines = [head]
+  if (picked?.domPath !== undefined && picked.domPath.length > 0) {
+    lines.push(`DOM: ${picked.domPath}`)
+  }
+  if (picked?.text !== undefined && picked.text.length > 0) {
+    lines.push(`Text: ${JSON.stringify(picked.text)}`)
+  }
+  if (currentModel !== undefined) {
+    lines.push(`Model:\n${JSON.stringify(currentModel, null, 2)}`)
+  }
+  return lines.join("\n")
 }
 
 const CopyRefButton = (
@@ -618,16 +638,16 @@ const CopyRefButton = (
     : null
   const target = shown ?? picked ?? undefined
   if (target === undefined) return null
-  const tag = picked !== null && picked.instance === target.instance
-    ? picked.tag
+  const matchedPick = picked !== null && picked.instance === target.instance
+    ? picked
     : undefined
   const text = formatElementRef(
     target,
-    tag,
+    matchedPick,
     latestModelOf(session, target.instance)
   )
   return h.button.class("clear").ref(CopyRefButtonRef)
-    .attr("title", "Copy component, path, tag and current Model")
+    .attr("title", "Copy element selector, text, component path and current Model")
     .on("click", OverlayMessage.ClickedCopyRef({ text }))
     .children(model.copiedRef ? "Copied ref" : "Copy ref")
 }

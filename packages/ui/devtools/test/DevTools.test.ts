@@ -1748,7 +1748,7 @@ describe("DevTools overlay", { concurrent: false }, () => {
       yield* click(HtmlLocator.getByRole(root, "button", { name: /pick/i }))
       move(saveN1)
       assert.strictEqual(box()?.style.top, "100px")
-      assert.strictEqual(text(box()), "/Workspace/Editor[n1]")
+      assert.strictEqual(text(box()), "/Workspace/Editor[n1] · button \"Save n1\"")
 
       // The row moves up under the pointer: still Save n1, at its new place.
       scrolled = 5
@@ -1759,7 +1759,7 @@ describe("DevTools overlay", { concurrent: false }, () => {
       scrolled = 40
       app.dispatchEvent(new Event("scroll"))
       assert.strictEqual(box()?.style.top, "100px")
-      assert.strictEqual(text(box()), "/Workspace/Editor[n2]")
+      assert.strictEqual(text(box()), "/Workspace/Editor[n2] · button \"Save n2\"")
     }).pipe(Effect.scoped))
 
   it.live("follows the newest root again when the picked root unmounts", () =>
@@ -1816,12 +1816,17 @@ describe("DevTools overlay", { concurrent: false }, () => {
         }
       )
 
+      const saveN1 = HtmlLocator.getByRole(app, "button", { name: "Save n1" })
+      saveN1.classList.add("styles_saveBtn__abc")
       yield* click(HtmlLocator.getByRole(root, "button", { name: /pick/i }))
-      yield* click(HtmlLocator.getByRole(app, "button", { name: "Save n1" }))
+      yield* click(saveN1)
       yield* click(HtmlLocator.getByRole(root, "button", { name: "Copy ref" }))
 
       assert.strictEqual(copied.length, 1)
-      assert.include(copied[0], "<button> in Editor (/Workspace/Editor[n1], instance #")
+      assert.include(copied[0], "<button.styles_saveBtn__abc> in Editor (/Workspace/Editor[n1], instance #")
+      assert.include(copied[0], "\nDOM: ")
+      assert.include(copied[0], "button.styles_saveBtn__abc")
+      assert.include(copied[0], "\nText: \"Save n1\"")
       assert.include(copied[0], "\nModel:\n")
       assert.include(copied[0], "\"draft\": \"Ship the inspector\"")
       assert.include(copied[0], "\"status\": \"Saved\"")
