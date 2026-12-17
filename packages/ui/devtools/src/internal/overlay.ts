@@ -18,7 +18,7 @@ import * as Subscription from "effect/ui/Subscription"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import * as Inspector from "../Inspector.ts"
-import { Paused, type Picked, Rule } from "./control.ts"
+import { Paused, Picked, Rule } from "./control.ts"
 import * as Read from "./read.ts"
 import * as Rules from "./rules.ts"
 
@@ -114,7 +114,9 @@ const OverlayModel = Schema.Struct({
   announced: Schema.NullOr(Schema.String),
   picking: Schema.Boolean,
   // The session of the last pick, shown when nothing is paused.
-  session: Schema.NullOr(Schema.String)
+  session: Schema.NullOr(Schema.String),
+  picked: Schema.NullOr(Picked),
+  copiedRef: Schema.Boolean
 })
 
 type OverlayModel = typeof OverlayModel.Type
@@ -142,6 +144,9 @@ const OverlayMessage = UiSchema.TaggedEnum({
   ClickedCopyFrame: { seq: Schema.Number, text: Schema.String },
   SucceededCopyFrame: { seq: Schema.Number },
   FailedCopyFrame: {},
+  ClickedCopyRef: { text: Schema.String },
+  SucceededCopyRef: {},
+  FailedCopyRef: {},
   ClickedTimeTravel: Page.fields,
   ScrubbedPage: { seq: Schema.Number },
   ClickedResume: {},
@@ -154,7 +159,7 @@ const OverlayMessage = UiSchema.TaggedEnum({
   ClosedCornerPicker: {},
   ChosePosition: { position: Position },
   ClickedPick: {},
-  Picked: { session: Schema.String, instance: Schema.Number },
+  Picked: Picked.fields,
   CancelledPick: {},
   HoveredInstance: { instance: Schema.NullOr(Schema.Number) }
 })
@@ -162,6 +167,7 @@ const OverlayMessage = UiSchema.TaggedEnum({
 type OverlayMessage = typeof OverlayMessage.Type
 
 const CopyButton = Html.ref("DevToolsCopyFrame", "button")
+const CopyRefButtonRef = Html.ref("DevToolsCopyRef", "button")
 
 const CopyFrame = Command.make(
   "devtools/CopyFrame",
@@ -180,6 +186,27 @@ const CopyFrame = Command.make(
       Effect.match({
         onSuccess: () => OverlayMessage.SucceededCopyFrame({ seq }),
         onFailure: () => OverlayMessage.FailedCopyFrame()
+      })
+    )
+)
+
+const CopyRef = Command.make(
+  "devtools/CopyRef",
+  { args: { text: Schema.String } },
+  ({ text }) =>
+    Renderer.Refs.use((refs) => refs.lookup(CopyRefButtonRef)).pipe(
+      Effect.flatMap((button) =>
+        Effect.tryPromise(() => {
+          const clipboard = Option.getOrUndefined(button)?.ownerDocument
+            .defaultView?.navigator.clipboard
+          return clipboard === undefined
+            ? Promise.reject()
+            : clipboard.writeText(text)
+        })
+      ),
+      Effect.match({
+        onSuccess: () => OverlayMessage.SucceededCopyRef(),
+        onFailure: () => OverlayMessage.FailedCopyRef()
       })
     )
 )
@@ -543,10 +570,73 @@ const CornerPicker = (h: H, model: OverlayModel) =>
         )
   )
 
+const latestModelOf = (
+  session: Session | undefined,
+  instance: number
+): Schema.Json | undefined => {
+  if (session === undefined) return undefined
+  const entries = session.entries()
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!
+    if (
+      (entry._tag === "Update" || entry._tag === "Mounted" ||
+        entry._tag === "Waiting") &&
+      entry.instance === instance
+    ) {
+      return entry.model
+    }
+  }
+  return undefined
+}
+
+const formatElementRef = (
+  target: {
+    readonly component: string
+    readonly path: string
+    readonly instance: number
+  },
+  tag: string | undefined,
+  currentModel: Schema.Json | undefined
+): string => {
+  const head = tag === undefined
+    ? `${target.component} (${target.path}, instance #${target.instance})`
+    : `<${tag}> in ${target.component} (${target.path}, instance #${target.instance})`
+  return currentModel === undefined
+    ? head
+    : `${head}\nModel:\n${JSON.stringify(currentModel, null, 2)}`
+}
+
+const CopyRefButton = (
+  h: H,
+  session: Session | undefined,
+  shown: Inspector.Summary | undefined,
+  model: OverlayModel
+) => {
+  const picked = model.picked !== null &&
+      (session === undefined || model.picked.session === session.id)
+    ? model.picked
+    : null
+  const target = shown ?? picked ?? undefined
+  if (target === undefined) return null
+  const tag = picked !== null && picked.instance === target.instance
+    ? picked.tag
+    : undefined
+  const text = formatElementRef(
+    target,
+    tag,
+    latestModelOf(session, target.instance)
+  )
+  return h.button.class("clear").ref(CopyRefButtonRef)
+    .attr("title", "Copy component, path, tag and current Model")
+    .on("click", OverlayMessage.ClickedCopyRef({ text }))
+    .children(model.copiedRef ? "Copied ref" : "Copy ref")
+}
+
 const Header = (
   h: H,
   session: Session | undefined,
   count: number,
+  shown: Inspector.Summary | undefined,
   model: OverlayModel
 ) => {
   const following = model.selected === null && model.pinned
@@ -570,6 +660,7 @@ const Header = (
       )
       .on("click", OverlayMessage.ClickedClear()).children("Clear"),
     PickButton(h, model),
+    CopyRefButton(h, session, shown, model),
     h.button.class("follow", following && "on").attr(
       "aria-pressed",
       `${following}`
@@ -1964,7 +2055,7 @@ const Panel = (h: H, model: OverlayModel) => {
       "Effect UI inspector"
     ).children(
       h.span.class("grip").attr("aria-hidden", "true"),
-      Header(h, undefined, 0, model),
+      Header(h, undefined, 0, undefined, model),
       h.p.class("empty-note").children(
         "Nothing logged yet. Entries appear here as the app runs."
       )
@@ -2014,7 +2105,7 @@ const Panel = (h: H, model: OverlayModel) => {
     "Effect UI inspector"
   ).attr("data-pane", model.pane).children(
     h.span.class("grip").attr("aria-hidden", "true"),
-    Header(h, session, entries.length, model),
+    Header(h, session, entries.length, shown, model),
     page === null
       ? null
       : PausedBar(h, page, model.paused, timeline, feed.paintable),
@@ -2181,7 +2272,9 @@ export const Overlay = Html.component({
     pickingCorner: false,
     announced: null,
     picking: false,
-    session: null
+    session: null,
+    picked: null,
+    copiedRef: false
   }),
   update: {
     ReceivedFrames: ($) =>
@@ -2205,6 +2298,7 @@ export const Overlay = Html.component({
       $.evolve({
         open: false,
         pickingCorner: false,
+        copiedRef: false,
         failures: $.props.feed.failures()
       }).run(
         SaveOpen.make({ open: false }),
@@ -2215,6 +2309,7 @@ export const Overlay = Html.component({
       return $.evolve({
         selected: seq,
         pane: "entry",
+        copiedRef: false,
         ...($.model.pinned ? { pins: increment } : {}),
         ...openTo($.model, $.props.feed, seq),
         ...paint.model
@@ -2236,7 +2331,11 @@ export const Overlay = Html.component({
       })
         .run(...paint.commands)
     },
-    ClickedScope: ($, { instance }) => $.evolve({ scope: $.model.scope === instance ? null : instance }),
+    ClickedScope: ($, { instance }) =>
+      $.evolve({
+        scope: $.model.scope === instance ? null : instance,
+        copiedRef: false
+      }),
     TypedFind: ($, { text }) => $.evolve({ find: text }),
     ClickedBrowse: ($, { branches, browse }) => $.evolve({ browse, branches }),
     ToggledBranch: ($, { instance }) =>
@@ -2275,6 +2374,9 @@ export const Overlay = Html.component({
     ClickedCopyFrame: ($, { seq, text }) => $.evolve({ copied: null }).run(CopyFrame.make({ seq, text })),
     SucceededCopyFrame: ($, { seq }) => $.evolve({ copied: seq }),
     FailedCopyFrame: ($) => $.evolve({ copied: null }),
+    ClickedCopyRef: ($, { text }) => $.evolve({ copiedRef: false }).run(CopyRef.make({ text })),
+    SucceededCopyRef: ($) => $.evolve({ copiedRef: true, announced: "Copied element reference" }),
+    FailedCopyRef: ($) => $.evolve({ copiedRef: false }),
     ClickedTimeTravel: ($, { session, seq }) =>
       shows($.model, session, seq)
         ? $.evolve(resumed).run(resumePage())
@@ -2332,19 +2434,21 @@ export const Overlay = Html.component({
       pageAt($.model) === null
         ? $.evolve({ picking: !$.model.picking, pickingCorner: false })
         : $.model,
-    Picked: ($, { instance, session }) => {
-      const picked = $.props.feed.inspector.sessions().find((s) => s.id === session)
+    Picked: ($, picked) => {
+      const target = $.props.feed.inspector.sessions().find((s) => s.id === picked.session)
       return $.evolve({
         open: true,
         picking: false,
-        session,
-        scope: instance,
+        session: picked.session,
+        picked,
+        copiedRef: false,
+        scope: picked.instance,
         find: "",
-        ...(picked === undefined ? {} : {
+        ...(target === undefined ? {} : {
           branches: openedTo(
             $.model.branches,
-            picked,
-            picked.summary(instance)
+            target,
+            target.summary(picked.instance)
           )
         }),
         selected: null,
@@ -2371,10 +2475,7 @@ export const Overlay = Html.component({
         Stream.map((picked) =>
           picked === undefined
             ? OverlayMessage.CancelledPick()
-            : OverlayMessage.Picked({
-              session: picked.session,
-              instance: picked.instance
-            })
+            : OverlayMessage.Picked(picked)
         )
       )
     )

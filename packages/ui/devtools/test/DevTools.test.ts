@@ -1794,4 +1794,38 @@ describe("DevTools overlay", { concurrent: false }, () => {
         "false"
       )
     }).pipe(Effect.scoped))
+
+  it.live("copies component, path, tag and current Model after Pick", () =>
+    Effect.gen(function*() {
+      localStorage.clear()
+      const services = yield* Layer.build(DevTools.layer())
+      const app = yield* play("open").pipe(Effect.provide(services))
+      yield* settle
+      const root = overlay()
+      sized(root)
+
+      const copied: Array<string> = []
+      Object.defineProperty(
+        root.ownerDocument.defaultView!.navigator,
+        "clipboard",
+        {
+          configurable: true,
+          value: {
+            writeText: (value: string) => Promise.resolve(void copied.push(value))
+          }
+        }
+      )
+
+      yield* click(HtmlLocator.getByRole(root, "button", { name: /pick/i }))
+      yield* click(HtmlLocator.getByRole(app, "button", { name: "Save n1" }))
+      yield* click(HtmlLocator.getByRole(root, "button", { name: "Copy ref" }))
+
+      assert.strictEqual(copied.length, 1)
+      assert.include(copied[0], "<button> in Editor (/Workspace/Editor[n1], instance #")
+      assert.include(copied[0], "\nModel:\n")
+      assert.include(copied[0], "\"draft\": \"Ship the inspector\"")
+      assert.include(copied[0], "\"status\": \"Saved\"")
+      assert.notInclude(copied[0], token)
+      assert.isDefined(HtmlLocator.getByRole(root, "button", { name: "Copied ref" }))
+    }).pipe(Effect.scoped))
 })
